@@ -1,5 +1,10 @@
 # Manual unpublish of @vibecontrols/plugin-sdk versions from npmjs.
 # Within npm 72-hour unpublish window; after that, falls back to deprecate.
+# BOFF-17508: release.yml now publishes through npm trusted publishing (OIDC)
+# and holds no npm token. Trusted publishing cannot unpublish or deprecate, and
+# the npm publish tokens are being retired, so this workflow stops working once
+# its token is revoked. Unpublish or deprecate from a maintainer's own npm
+# session with 2FA instead (npm unpublish / npm deprecate).
 
 name: NPM Unpublish
 
