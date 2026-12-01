@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@b0ab9a9b9fc922aacc7cf441b2f84dcce731749e
+# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
 # source: .github/workflows/node-lib-pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Reusable PR check for Bun/TypeScript libraries and Node tools: be-sdk and the
 # other platform libraries (sdk-libs, cli-sdk, mcp-libs, web/fe SDKs), CLIs,
@@ -32,10 +32,10 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Runner label.
+        description: 'Runner label override. Empty (the default) routes each job itself: vars.LINUX_RUNNER, or vars.LINUX_DIND_RUNNER for jobs that need Docker, falling back to ubuntu-latest.'
         required: false
         type: string
-        default: ubuntu-latest
+        default: ''
       timeout-minutes:
         description: Timeout of the sanity job in minutes.
         required: false
@@ -112,8 +112,11 @@ on:
         type: boolean
         default: false
     secrets:
-      NPM_TOKEN:
+      NPM_READ_TOKEN:
         description: Token for private @burdenoff dependencies. Not needed when every dependency is public.
+        required: false
+      NPM_TOKEN:
+        description: Deprecated and ignored. PR jobs run branch code, so they only ever read the read-only NPM_READ_TOKEN (BOFF-10196); declared so callers that still pass NPM_TOKEN explicitly keep validating.
         required: false
     outputs:
       sanity-result:
@@ -128,7 +131,7 @@ permissions: {}
 jobs:
   sanity:
     name: Sanity (format, lint, typecheck, build, test + coverage)
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
@@ -191,7 +194,7 @@ jobs:
           working-directory: ${{ inputs.working-directory }}
           bun-version-file: ${{ inputs.bun-version-file }}
           cache-mode: ${{ steps.mode.outputs.install }}
-          npm-token: ${{ secrets.NPM_TOKEN }}
+          npm-token: ${{ secrets.NPM_READ_TOKEN }}
 
       - name: Restore the sanity state
         uses: ./.github/actions/ci-workflows/common/restore-sanity-cache
@@ -249,7 +252,7 @@ jobs:
   audit:
     name: bun audit
     if: inputs.audit
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -270,7 +273,7 @@ jobs:
           bun-version-file: ${{ inputs.bun-version-file }}
           cache-mode: read
           toolchain-check: 'false'
-          npm-token: ${{ secrets.NPM_TOKEN }}
+          npm-token: ${{ secrets.NPM_READ_TOKEN }}
 
       - name: bun audit
         env:
