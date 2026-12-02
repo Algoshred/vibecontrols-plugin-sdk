@@ -53,9 +53,22 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: .bun-version
+          # No Bun binary cache saves from pull requests: saves are billed egress (BOFF-17809).
+          no-cache: ${{ github.event_name == 'pull_request' }}
 
       - name: Cache Bun dependencies
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ matrix.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ matrix.os }}-
+
+      # Pull requests restore without saving: a PR-scoped cache save is never reused and saves are billed egress (BOFF-17809).
+      - name: Cache Bun dependencies
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v5
         with:
           path: ~/.bun/install/cache
           key: bun-${{ matrix.os }}-${{ hashFiles('bun.lock') }}
