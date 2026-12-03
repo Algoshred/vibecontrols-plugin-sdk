@@ -238,6 +238,34 @@ describe("DeskGuard.run", () => {
     expect(again.ack).toEqual({ ...first.ack, replay: true });
     expect<unknown>(await again.finished).toEqual(firstResult);
 
+    // While the owner has stopped the machine, a replay is refused like any
+    // other run; once the stop is lifted the stored answer comes back.
+    let killed = false;
+    let remote = true;
+    const stoppable = guardWith({
+      killSwitchEngaged: () => killed,
+      consentGranted: () => remote,
+    });
+    const kept = runReq();
+    const keptFirst = await stoppable.run(kept, async () => done(2));
+    await keptFirst.finished;
+    killed = true;
+    expect((await stoppable.run(kept, async () => done())).ack).toEqual({
+      jobId: kept.jobId,
+      accepted: false,
+      error: { code: "KILL_SWITCH", message: "the kill switch is engaged" },
+    });
+    killed = false;
+    remote = false;
+    expect((await stoppable.run(kept, async () => done())).ack.error?.code).toBe(
+      "LOCAL_CONSENT_OFF",
+    );
+    remote = true;
+    expect((await stoppable.run(kept, async () => done())).ack).toEqual({
+      ...keptFirst.ack,
+      replay: true,
+    });
+
     // A refusal is not stored: the same key is checked again once the cause is gone.
     let approved = false;
     const consenting = guardWith({ subjectApproved: () => approved });
@@ -292,20 +320,29 @@ describe("DeskGuard.run", () => {
     expect((await guard.run(runReq(), async () => done())).ack.accepted).toBe(true);
   });
 
-  it("checks in the contract's order: kill switch, remote control, consent subject, session, schema, capabilities, shell", async () => {
-    const state = { killed: true, consent: false, subject: false, usable: false };
+  it("checks in the contract's order: kill switch, remote control, fence, consent subject, session, schema, capabilities, shell", async () => {
+    const state = { killed: false, consent: true, subject: true, usable: true };
     const guard = guardWith({
       killSwitchEngaged: () => state.killed,
       consentGranted: () => state.consent,
       subjectApproved: () => state.subject,
       sessionCheck: () => (state.usable ? { usable: true } : { usable: false, reason: "locked" }),
     });
+    // Raise the session's fence to 7 with one accepted run.
+    const fenced = await guard.run(runReq({ fencingToken: "7" }), async () => done());
+    expect(fenced.ack.accepted).toBe(true);
+    await fenced.finished;
+
+    Object.assign(state, { killed: true, consent: false, subject: false, usable: false });
     const codeOf = async (over: Partial<DeskRunRequest> = {}, needs = {}) =>
-      (await guard.run(runReq(over), async () => done(), needs)).ack.error;
-    expect((await codeOf())?.code).toBe("KILL_SWITCH");
+      (await guard.run(runReq({ fencingToken: "7", ...over }), async () => done(), needs)).ack
+        .error;
+    // Every check fails at once: the kill switch wins, even over a stale token.
+    expect((await codeOf({ fencingToken: "6" }))?.code).toBe("KILL_SWITCH");
     state.killed = false;
-    expect((await codeOf())?.code).toBe("LOCAL_CONSENT_OFF");
+    expect((await codeOf({ fencingToken: "6" }))?.code).toBe("LOCAL_CONSENT_OFF");
     state.consent = true;
+    expect((await codeOf({ fencingToken: "6" }))?.code).toBe("STALE_FENCING_TOKEN");
     expect((await codeOf())?.code).toBe("CONSENT_REQUIRED");
     state.subject = true;
     expect(await codeOf()).toEqual({

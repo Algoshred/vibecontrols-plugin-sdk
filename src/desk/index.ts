@@ -511,7 +511,25 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     if (highest === undefined || token > highest) fences.set(deskId, token);
   }
 
-  /** The pre-flight checks of contract section 7.1, after the fence. */
+  /**
+   * The first two pre-flight checks of contract section 7.1: the kill switch,
+   * then remote control. They come before the fence and before an idempotent
+   * replay, so a machine whose owner stopped it answers `KILL_SWITCH` or
+   * `LOCAL_CONSENT_OFF` whatever else is wrong with the request. A replay is
+   * refused too while either is on; the job's own `finished` result still
+   * reports how it ended.
+   */
+  function ownerStop(): DeskActError | null {
+    if (options.killSwitchEngaged?.()) {
+      return { code: "KILL_SWITCH", message: "the kill switch is engaged" };
+    }
+    if (options.consentGranted && !options.consentGranted()) {
+      return { code: "LOCAL_CONSENT_OFF", message: "remote control is off on this machine" };
+    }
+    return null;
+  }
+
+  /** The pre-flight checks of contract section 7.1 that follow the fence. */
   function admit(
     request: DeskRunRequest,
     requirements: DeskRunRequirements,
@@ -519,10 +537,6 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
   ): DeskActError | null {
     const refuse = (code: DeskErrorCode, message: string, detail?: Record<string, unknown>) =>
       detail ? { code, message, detail } : { code, message };
-    if (options.killSwitchEngaged?.()) return refuse("KILL_SWITCH", "the kill switch is engaged");
-    if (options.consentGranted && !options.consentGranted()) {
-      return refuse("LOCAL_CONSENT_OFF", "remote control is off on this machine");
-    }
     if (!options.subjectApproved?.(request.subject)) {
       return refuse(
         "CONSENT_REQUIRED",
@@ -730,6 +744,10 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     ) {
       return refused({ code: "TIMEOUT", message: "timeoutMs is outside the allowed range" });
     }
+    // Contract section 7.1 order: kill switch, remote control, fence, then
+    // the rest in admit(). The checks above only reject a malformed request.
+    const stop = ownerStop();
+    if (stop) return refused(stop);
     const highest = fences.get(request.deskId);
     if (highest !== undefined && token < highest) {
       return refused({
