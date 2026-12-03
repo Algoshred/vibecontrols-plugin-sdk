@@ -271,7 +271,7 @@ describe("parseDeskAction: version 2 goldens", () => {
 
   for (const [input, output] of goldens) {
     it(`parses ${JSON.stringify(input)} unchanged`, () => {
-      expect(ok(parseDeskAction(input))).toEqual(output as never);
+      expect<unknown>(ok(parseDeskAction(input))).toEqual(output);
     });
   }
 
@@ -429,9 +429,11 @@ describe("parseDeskTarget: v3 kinds", () => {
       region: { x: 0, y: 0, w: 10, h: 10 },
       recordedScale: 1.5,
     });
-    expect(ok(parseDeskTarget({ by: "image", pngBase64: pngOf(256, 256) }))).toMatchObject({
-      by: "image",
-    });
+    expect<unknown>(ok(parseDeskTarget({ by: "image", pngBase64: pngOf(256, 256) }))).toMatchObject(
+      {
+        by: "image",
+      },
+    );
     expect(err(parseDeskTarget({ by: "image", pngBase64: pngOf(257, 10) }))).toContain(
       "256 by 256",
     );
@@ -480,7 +482,10 @@ describe("parseDeskTarget: v3 kinds", () => {
       source: "ocr",
       region: { x: 1, y: 2, w: 3, h: 4 },
     });
-    expect(ok(parseDeskTarget({ by: "text", text: "Save" }))).toEqual({ by: "text", text: "Save" });
+    expect<unknown>(ok(parseDeskTarget({ by: "text", text: "Save" }))).toEqual({
+      by: "text",
+      text: "Save",
+    });
     expect(err(parseDeskTarget({ by: "text", text: "x".repeat(257) }))).toContain(
       "longer than 256",
     );
@@ -489,7 +494,12 @@ describe("parseDeskTarget: v3 kinds", () => {
   });
 
   it("parses bounds", () => {
-    expect(ok(parseDeskBounds({ x: -5, y: 0, w: 1, h: 1 }))).toEqual({ x: -5, y: 0, w: 1, h: 1 });
+    expect<unknown>(ok(parseDeskBounds({ x: -5, y: 0, w: 1, h: 1 }))).toEqual({
+      x: -5,
+      y: 0,
+      w: 1,
+      h: 1,
+    });
     expect(err(parseDeskBounds(null))).toContain("bounds must be an object");
     expect(err(parseDeskBounds({ x: 0, y: 0, w: -1, h: 0 }))).toContain("bounds.w");
   });
@@ -600,7 +610,7 @@ describe("parseDeskAction: v3 actions", () => {
   ];
   for (const [input, output] of goldens) {
     it(`parses ${JSON.stringify(input).slice(0, 90)}`, () => {
-      expect(ok(parseDeskAction(input))).toEqual(output as never);
+      expect<unknown>(ok(parseDeskAction(input))).toEqual(output);
     });
   }
 
@@ -657,11 +667,11 @@ describe("parseDeskActRequest", () => {
     action: { type: "screenshot" },
   };
   it("parses the envelope with and without the version", () => {
-    expect(ok(parseDeskActRequest(base))).toEqual(base as never);
-    expect(ok(parseDeskActRequest({ ...base, deskContractVersion: 3 }))).toEqual({
+    expect<unknown>(ok(parseDeskActRequest(base))).toEqual(base);
+    expect<unknown>(ok(parseDeskActRequest({ ...base, deskContractVersion: 3 }))).toEqual({
       ...base,
       deskContractVersion: 3,
-    } as never);
+    });
   });
   it("refuses bad envelopes", () => {
     expect(err(parseDeskActRequest(null))).toContain("request must be an object");
@@ -688,7 +698,7 @@ const subject = {
 
 describe("parseDeskSubject", () => {
   it("parses and refuses", () => {
-    expect(ok(parseDeskSubject({ ...subject, extra: 1 }))).toEqual(subject as never);
+    expect<unknown>(ok(parseDeskSubject({ ...subject, extra: 1 }))).toEqual(subject);
     expect(
       ok(parseDeskSubject({ subjectKind: "steward", subjectRef: "s", displayName: "S", apps: [] })),
     ).toEqual({ subjectKind: "steward", subjectRef: "s", displayName: "S", apps: [] });
@@ -716,7 +726,7 @@ describe("parseDeskRunRequest", () => {
     timeoutMs: 60_000,
   };
   it("parses a minimal request and defaults screenshots to failure", () => {
-    expect(ok(parseDeskRunRequest(run))).toEqual({ ...run, screenshots: "failure" } as never);
+    expect<unknown>(ok(parseDeskRunRequest(run))).toEqual({ ...run, screenshots: "failure" });
   });
   it("parses every optional field", () => {
     const full = {
@@ -729,7 +739,7 @@ describe("parseDeskRunRequest", () => {
       startAtStep: 2,
       checkpoint: { stepIndex: 1, vars: { x: 1 } },
     };
-    expect(ok(parseDeskRunRequest(full))).toEqual(full as never);
+    expect<unknown>(ok(parseDeskRunRequest(full))).toEqual(full);
   });
   it("refuses bad requests", () => {
     expect(err(parseDeskRunRequest(1))).toContain("request must be an object");
@@ -777,15 +787,15 @@ describe("parseDeskRunRequest", () => {
   });
 
   it("parses cancel and resume", () => {
-    expect(ok(parseDeskCancelRequest({ jobId: "j" }))).toEqual({ jobId: "j" });
-    expect(ok(parseDeskCancelRequest({ jobId: "j", reason: "user" }))).toEqual({
+    expect<unknown>(ok(parseDeskCancelRequest({ jobId: "j" }))).toEqual({ jobId: "j" });
+    expect<unknown>(ok(parseDeskCancelRequest({ jobId: "j", reason: "user" }))).toEqual({
       jobId: "j",
       reason: "user",
     });
     expect(err(parseDeskCancelRequest(null))).toContain("request must be");
     expect(err(parseDeskCancelRequest({}))).toContain("jobId");
     expect(err(parseDeskCancelRequest({ jobId: "j", reason: "" }))).toContain("reason");
-    expect(ok(parseDeskResumeRequest({ jobId: "j", fencingToken: "9" }))).toEqual({
+    expect<unknown>(ok(parseDeskResumeRequest({ jobId: "j", fencingToken: "9" }))).toEqual({
       jobId: "j",
       fencingToken: "9",
     });
@@ -830,11 +840,11 @@ describe("parseDeskJobEventEnvelope", () => {
   ];
   for (const event of events) {
     it(`parses ${JSON.stringify(event).slice(0, 70)}`, () => {
-      expect(ok(parseDeskJobEventEnvelope({ jobId: "j", seq: 1, event }))).toEqual({
+      expect<unknown>(ok(parseDeskJobEventEnvelope({ jobId: "j", seq: 1, event }))).toEqual({
         jobId: "j",
         seq: 1,
         event,
-      } as never);
+      });
     });
   }
 
@@ -975,7 +985,7 @@ describe("capabilities and sessions", () => {
       allowShell: true,
       sessions: false,
     });
-    expect(ok(parseDeskCapabilities({ deskContractVersion: 3 }))).toMatchObject({
+    expect<unknown>(ok(parseDeskCapabilities({ deskContractVersion: 3 }))).toMatchObject({
       actions: [],
       scriptVersions: [],
       scriptSchemaHashes: [],
@@ -984,7 +994,7 @@ describe("capabilities and sessions", () => {
       "deskContractVersion must be 3",
     );
     expect(err(parseDeskCapabilities([]))).toContain("capabilities must be an object");
-    expect(ok(parseDeskProviderCapabilities({ actions: "x" }))).toEqual({
+    expect<unknown>(ok(parseDeskProviderCapabilities({ actions: "x" }))).toEqual({
       actions: [],
       targetKinds: [],
       selectorPlatforms: [],
@@ -1004,8 +1014,8 @@ describe("capabilities and sessions", () => {
     missingPermissions: [],
   };
   it("parses sessions", () => {
-    expect(ok(parseDeskSession(session))).toEqual(session as never);
-    expect(
+    expect<unknown>(ok(parseDeskSession(session))).toEqual(session);
+    expect<unknown>(
       ok(
         parseDeskSession({
           ...session,
@@ -1019,8 +1029,8 @@ describe("capabilities and sessions", () => {
       user: "rpatest",
       display: ":0",
       busy: { jobId: "j", holderKind: "workflow" },
-    } as never);
-    expect(ok(parseDeskSession({ ...session, busy: undefined }))).toEqual(session as never);
+    });
+    expect<unknown>(ok(parseDeskSession({ ...session, busy: undefined }))).toEqual(session);
     expect(err(parseDeskSession(null))).toContain("session must be an object");
     expect(err(parseDeskSession({ ...session, kind: "vnc" }))).toContain("kind");
     expect(err(parseDeskSession({ ...session, busy: 1 }))).toContain(
@@ -1042,7 +1052,7 @@ describe("stream and input", () => {
       maxWidth: 1280,
       quality: 60,
     };
-    expect(ok(parseDeskStreamStart(start))).toEqual(start as never);
+    expect<unknown>(ok(parseDeskStreamStart(start))).toEqual(start);
     expect(err(parseDeskStreamStart({ ...start, maxFps: 6 }))).toContain("maxFps");
     expect(err(parseDeskStreamStart({ ...start, quality: 61 }))).toContain("quality");
     expect(err(parseDeskStreamStart({ ...start, viewer: 1 }))).toContain(
@@ -1053,7 +1063,7 @@ describe("stream and input", () => {
     ).toContain("viewer.holderKind");
     expect(err(parseDeskStreamStart(null))).toContain("request must be");
     expect(err(parseDeskStreamStart({ ...start, streamId: "" }))).toContain("streamId");
-    expect(ok(parseDeskStreamStop({ streamId: "s" }))).toEqual({ streamId: "s" });
+    expect<unknown>(ok(parseDeskStreamStop({ streamId: "s" }))).toEqual({ streamId: "s" });
     expect(err(parseDeskStreamStop({}))).toContain("streamId");
     expect(err(parseDeskStreamStop(null))).toContain("request must be");
   });
@@ -1068,7 +1078,7 @@ describe("stream and input", () => {
       { kind: "key_up", key: "Shift" },
       { kind: "text", text: "hello" },
     ];
-    for (const e of good) expect(ok(parseDeskInputEvent(e))).toEqual(e as never);
+    for (const e of good) expect<unknown>(ok(parseDeskInputEvent(e))).toEqual(e);
     expect(err(parseDeskInputEvent(null))).toContain("input event must be an object");
     expect(err(parseDeskInputEvent({ kind: "teleport" }))).toContain("unknown input kind");
     expect(err(parseDeskInputEvent({ kind: "pointer_move", x: -1, y: 0 }))).toContain("x must be");
@@ -1087,7 +1097,7 @@ describe("stream and input", () => {
       fencingToken: "4",
       events: [{ kind: "text", text: "a" }],
     };
-    expect(ok(parseDeskInputCommand(cmd))).toEqual(cmd as never);
+    expect<unknown>(ok(parseDeskInputCommand(cmd))).toEqual(cmd);
     expect(err(parseDeskInputCommand({ ...cmd, events: [] }))).toContain(
       "events must hold 1 to 100",
     );

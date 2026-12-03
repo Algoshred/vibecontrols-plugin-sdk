@@ -343,8 +343,18 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     if (scope && "target" in scope) {
       const root = one(scope.target);
       if (!isNode(root)) return root;
+      // Collect the subtree until it stops growing: fixtures may list a
+      // child before its parent.
       const keep = new Set([root.ref]);
-      for (const n of nodes) if (n.parentRef && keep.has(n.parentRef)) keep.add(n.ref);
+      for (let grew = true; grew;) {
+        grew = false;
+        for (const n of nodes) {
+          if (n.parentRef && keep.has(n.parentRef) && !keep.has(n.ref)) {
+            keep.add(n.ref);
+            grew = true;
+          }
+        }
+      }
       pool = nodes.filter((n) => keep.has(n.ref));
     } else if (scope) {
       const w = windows.find(
@@ -554,6 +564,7 @@ export function isDeskTreeSnapshot(value: DeskActResult["snapshot"]): value is D
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as { format?: unknown }).format === "desk-tree-v1"
+    "format" in value &&
+    value.format === "desk-tree-v1"
   );
 }

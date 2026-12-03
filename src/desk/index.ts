@@ -197,7 +197,13 @@ export interface DeskGuard {
   raiseFence(deskId: string, token: bigint | string): void;
   /** The highest token seen for a desk, or null before the first call. */
   fenceOf(deskId: string): bigint | null;
-  /** v3: run a whole script as one job (contract section 7). Answers at once; the job runs on. */
+  /**
+   * v3: run a whole script as one job (contract section 7). Answers at once;
+   * the job runs on. A repeated idempotency key of an accepted run returns
+   * its first answer with `replay: true` and the same `finished`. A refused
+   * run is not stored and does not raise the session's fence: a retry with
+   * the same key is checked again.
+   */
   run(
     request: DeskRunRequest,
     executor: DeskScriptExecutor,
@@ -293,7 +299,27 @@ interface RunningJob {
   steps: Set<string>;
   /** The deadline and, after `cancel`, the clean-up bound. Cleared when the job settles. */
   timers: Array<ReturnType<typeof setTimeout>>;
+  /**
+   * Backend calls of this job still running. An aborted call returns at once,
+   * but the provider may still be driving the screen, so the session stays
+   * busy until these finish (or the clean-up bound passes).
+   */
+  inFlight: number;
+  /** Called when a backend call of this job ends. */
+  callEnded(): void;
   settle(outcome: DeskRunOutcome): void;
+}
+
+/** What an action of a stopped job reports: one answer per reason, in flight or not. */
+function stoppedResult(job: RunningJob): DeskActResult {
+  return job.cancelled && job.abortCode === null
+    ? fail("DESK_UNAVAILABLE", "the job was cancelled", { reason: "cancelled" })
+    : fail(job.abortCode ?? "TIMEOUT", "the job was stopped");
+}
+
+/** A positive, finite timeout, or undefined. */
+function positiveMs(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 interface StoredRun {
@@ -405,6 +431,8 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       return fail("DESK_OFFLINE", "the workspace folder is not available");
     }
     if ("ok" in paths) return paths;
+    // The job may have stopped while the paths were resolved.
+    if (parent?.controller.signal.aborted) return stoppedResult(parent);
 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -417,20 +445,24 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       if (parent) {
         onParentAbort = () => {
           controller.abort();
-          resolve(fail(parent.abortCode ?? "TIMEOUT", "the job was stopped"));
+          resolve(stoppedResult(parent));
         };
         parent.controller.signal.addEventListener("abort", onParentAbort, { once: true });
       }
     });
     try {
+      const call = backend.act(request.action, {
+        deskId: request.deskId,
+        signal: controller.signal,
+        paths,
+      });
+      if (parent) {
+        parent.inFlight += 1;
+        const ended = () => parent.callEnded();
+        void call.then(ended, ended);
+      }
       return await Promise.race([
-        backend
-          .act(request.action, {
-            deskId: request.deskId,
-            signal: controller.signal,
-            paths,
-          })
-          .then((r): DeskActResult => ({ ...r, provenance: "UNTRUSTED" })),
+        call.then((r): DeskActResult => ({ ...r, provenance: "UNTRUSTED" })),
         stopped,
       ]);
     } catch (err) {
@@ -460,13 +492,16 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     }
     fences.set(request.deskId, token);
 
+    // Results are stored as the desk answered and shaped per caller on the
+    // way out, so a version 2 replay of a key a v3 caller used still gets
+    // the version 2 shape.
     const key = `${request.deskId}\u0000${request.idempotencyKey}`;
     const stored = completed.get(key);
-    if (stored) return stored;
+    if (stored) return deskResultFor(stored, request.deskContractVersion);
 
-    const result = deskResultFor(await execute(request), request.deskContractVersion);
+    const result = await execute(request);
     remember(key, result);
-    return result;
+    return deskResultFor(result, request.deskContractVersion);
   }
 
   function raiseFence(deskId: string, value: bigint | string) {
@@ -558,6 +593,11 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       resolveFinished = resolve;
     });
     let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const releaseSession = () => {
+      clearTimeout(drainTimer);
+      if (busy.get(job.deskId) === job.jobId) busy.delete(job.deskId);
+    };
 
     const job: RunningJob = {
       jobId: request.jobId,
@@ -568,15 +608,32 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       cancelled: false,
       steps: new Set(),
       timers: [],
+      inFlight: 0,
+      callEnded() {
+        job.inFlight -= 1;
+        if (settled && job.inFlight === 0) releaseSession();
+      },
       settle(outcome) {
         if (settled) return;
         settled = true;
         for (const t of job.timers) clearTimeout(t);
         jobs.delete(job.jobId);
-        if (busy.get(job.deskId) === job.jobId) busy.delete(job.deskId);
         if (!job.controller.signal.aborted) job.controller.abort();
+        // One script per session: the session stays busy while a provider
+        // call of this job is still running, at most for the clean-up bound.
+        if (job.inFlight === 0) {
+          releaseSession();
+        } else {
+          drainTimer = setTimeout(releaseSession, DESK_V3_LIMITS.cancelGraceMs);
+        }
+        // A cancelled job finishes `cancelled` whatever the executor returns,
+        // unless the kill switch stopped it.
+        const final: DeskRunOutcome =
+          job.cancelled && job.abortCode === null && outcome.status !== "cancelled"
+            ? { status: "cancelled", stepCount: outcome.stepCount }
+            : outcome;
         resolveFinished({
-          ...outcome,
+          ...final,
           jobId: job.jobId,
           durationMs: Math.max(0, now() - startedAt),
         });
@@ -593,11 +650,7 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       fenced: () => (fences.get(job.deskId) ?? job.token) > job.token,
       async act(action, step) {
         job.steps.add(step.stepId);
-        if (job.controller.signal.aborted) {
-          return job.cancelled
-            ? fail("DESK_UNAVAILABLE", "the job was cancelled", { reason: "cancelled" })
-            : fail(job.abortCode ?? "TIMEOUT", "the job was stopped");
-        }
+        if (job.controller.signal.aborted) return stoppedResult(job);
         if (SHELL_ACTIONS.has(action.type) && !runAllowShell) {
           return fail("SHELL_NOT_ALLOWED", `the run does not allow ${action.type}`);
         }
@@ -612,7 +665,10 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
             deskId: job.deskId,
             fencingToken: job.token,
             idempotencyKey: `${request.idempotencyKey}\u0001${++seq}`,
-            timeoutMs: Math.min(step.timeoutMs ?? request.stepTimeoutMs ?? left, left),
+            timeoutMs: Math.min(
+              positiveMs(step.timeoutMs) ?? positiveMs(request.stepTimeoutMs) ?? left,
+              left,
+            ),
             action,
             deskContractVersion: DESK_CONTRACT_VERSION,
           },
@@ -681,7 +737,6 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
         message: `fencing token ${token} is below ${highest}`,
       });
     }
-    fences.set(request.deskId, token);
 
     const key = `${request.deskId}\u0000${request.idempotencyKey}`;
     const stored = runs.get(key);
@@ -689,12 +744,15 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
 
     const runAllowShell = request.allowShell && (options.allowShell?.() ?? false);
     const refusal = admit(request, requirements, runAllowShell);
-    const answer: StoredRun = refusal
-      ? refused(refusal)
-      : {
-          ack: { jobId: request.jobId, accepted: true },
-          finished: start(request, token, executor, runAllowShell),
-        };
+    // A refused run neither raises the fence (it must not fence out the job
+    // that holds the session) nor is stored: nothing ran, so a retry with the
+    // same key is checked again once the session is free or consent given.
+    if (refusal) return refused(refusal);
+    fences.set(request.deskId, token);
+    const answer: StoredRun = {
+      ack: { jobId: request.jobId, accepted: true },
+      finished: start(request, token, executor, runAllowShell),
+    };
     bounded(runs, key, answer);
     return answer;
   }

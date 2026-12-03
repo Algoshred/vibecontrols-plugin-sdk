@@ -110,16 +110,21 @@ function num(fields: Fields, key: string, min: number, max: number): DeskParseRe
   return ok(value);
 }
 
+/** True when `value` is one of `allowed` (a type guard, so no cast is needed). */
+function isOneOf<T extends string>(allowed: readonly T[], value: unknown): value is T {
+  return allowed.some((item) => item === value);
+}
+
 function oneOf<T extends string>(
   fields: Fields,
   key: string,
   allowed: readonly T[],
 ): DeskParseResult<T> {
   const value = fields[key];
-  if (typeof value !== "string" || !(allowed as readonly string[]).includes(value)) {
+  if (!isOneOf(allowed, value)) {
     return bad(`${key} must be one of ${allowed.join(", ")}`);
   }
-  return ok(value as T);
+  return ok(value);
 }
 
 function optOneOf<T extends string>(
@@ -148,13 +153,13 @@ function strList(
     !Array.isArray(value) ||
     value.length > max ||
     !value.every(
-      (item) =>
+      (item): item is string =>
         typeof item === "string" && (allowEmptyItems || item.length > 0) && item.length <= chars,
     )
   ) {
     return bad(`${key} must be at most ${max} strings of at most ${chars} characters`);
   }
-  return ok([...(value as string[])]);
+  return ok([...value]);
 }
 
 function optStrList(
@@ -220,6 +225,9 @@ function all<R extends Record<string, DeskParseResult<unknown>>>(
     if (!result.ok) return result;
     out[key] = result.value;
   }
+  // Cast justified: `out` holds exactly the `value` of every entry of
+  // `results`, under the same keys, and TypeScript cannot follow a mapped
+  // type through `Object.entries`.
   return ok(out as { [K in keyof R]: Parsed<R[K]> });
 }
 
@@ -500,11 +508,11 @@ function parseV2Action(type: DeskV2Action["type"], value: Fields): DeskParseResu
         !Array.isArray(keys) ||
         keys.length === 0 ||
         keys.length > L2.maxKeys ||
-        !keys.every((k) => typeof k === "string" && k.length > 0 && k.length <= 64)
+        !keys.every((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 64)
       ) {
         return bad(`keys must be 1 to ${L2.maxKeys} non-empty key names`);
       }
-      return ok({ type, keys: [...(keys as string[])] });
+      return ok({ type, keys: [...keys] });
     }
 
     case "scroll": {
@@ -798,10 +806,10 @@ export interface DeskActRequestWire {
 
 export function parseDeskActRequest(value: unknown): DeskParseResult<DeskActRequestWire> {
   if (!isObject(value)) return bad("request must be an object");
-  const version = value["deskContractVersion"];
-  if (version !== undefined && version !== 2 && version !== DESK_CONTRACT_VERSION) {
-    return bad("deskContractVersion must be 2 or 3");
-  }
+  const rawVersion = value["deskContractVersion"];
+  let version: 2 | 3 | undefined;
+  if (rawVersion === 2 || rawVersion === DESK_CONTRACT_VERSION) version = rawVersion;
+  else if (rawVersion !== undefined) return bad("deskContractVersion must be 2 or 3");
   const parsed = all({
     deskId: str(value, "deskId", L3.idChars),
     fencingToken: token(value, "fencingToken"),
@@ -812,7 +820,7 @@ export function parseDeskActRequest(value: unknown): DeskParseResult<DeskActRequ
   if (!parsed.ok) return parsed;
   return ok(
     withOptional<DeskActRequestWire>(parsed.value, {
-      deskContractVersion: version as 2 | 3 | undefined,
+      deskContractVersion: version,
     }),
   );
 }
@@ -826,9 +834,7 @@ function knownList<T extends string>(value: unknown, known: readonly T[]): T[] {
   if (!Array.isArray(value)) return [];
   const out: T[] = [];
   for (const item of value) {
-    if ((known as readonly unknown[]).includes(item) && !out.includes(item as T)) {
-      out.push(item as T);
-    }
+    if (isOneOf(known, item) && !out.includes(item)) out.push(item);
   }
   return out;
 }
@@ -855,13 +861,13 @@ export function parseDeskCapabilities(value: unknown): DeskParseResult<DeskCapab
   }
   const provider = parseDeskProviderCapabilities(value);
   if (!provider.ok) return provider;
-  const versions = Array.isArray(value["scriptVersions"])
-    ? (value["scriptVersions"] as unknown[]).filter(
-        (v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0,
-      )
+  const rawVersions = value["scriptVersions"];
+  const rawHashes = value["scriptSchemaHashes"];
+  const versions = Array.isArray(rawVersions)
+    ? rawVersions.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0)
     : [];
-  const hashes = Array.isArray(value["scriptSchemaHashes"])
-    ? (value["scriptSchemaHashes"] as unknown[]).filter(
+  const hashes = Array.isArray(rawHashes)
+    ? rawHashes.filter(
         (h): h is string => typeof h === "string" && h.length > 0 && h.length <= L3.idChars,
       )
     : [];

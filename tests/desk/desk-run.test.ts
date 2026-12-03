@@ -236,14 +236,38 @@ describe("DeskGuard.run", () => {
     });
     expect(runs).toBe(1);
     expect(again.ack).toEqual({ ...first.ack, replay: true });
-    expect(await again.finished).toEqual(firstResult as never);
+    expect<unknown>(await again.finished).toEqual(firstResult);
 
-    // A refusal is the first answer too.
-    const refusedReq = runReq({ schemaHash: "unknown" });
-    const refused = await guard.run(refusedReq, async () => done());
-    const refusedAgain = await guard.run(refusedReq, async () => done());
-    expect(refusedAgain.ack).toEqual({ ...refused.ack, replay: true });
-    expect(refusedAgain.finished).toBeNull();
+    // A refusal is not stored: the same key is checked again once the cause is gone.
+    let approved = false;
+    const consenting = guardWith({ subjectApproved: () => approved });
+    const refusedReq = runReq();
+    const refused = await consenting.run(refusedReq, async () => done());
+    expect(refused.ack.error?.code).toBe("CONSENT_REQUIRED");
+    approved = true;
+    const retried = await consenting.run(refusedReq, async () => done());
+    expect(retried.ack).toEqual({ jobId: refusedReq.jobId, accepted: true });
+    await retried.finished;
+  });
+
+  it("does not raise the session's fence for a refused run", async () => {
+    const guard = guardWith();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let staleSeen: string | undefined;
+    const first = await guard.run(runReq({ fencingToken: "5" }), async (ctx) => {
+      await gate;
+      staleSeen = (await ctx.act({ type: "screenshot" }, { stepId: "a" })).error?.code;
+      return done(1);
+    });
+    const second = await guard.run(runReq({ fencingToken: "6" }), async () => done());
+    expect(second.ack.error?.code).toBe("DESK_UNAVAILABLE");
+    expect(guard.fenceOf("default")).toBe(5n);
+    release();
+    expect((await first.finished)?.status).toBe("succeeded");
+    expect(staleSeen).toBeUndefined();
   });
 
   it("runs one script per session and refuses a second with DESK_UNAVAILABLE and busyJobId", async () => {
@@ -440,7 +464,8 @@ describe("DeskGuard.run", () => {
     const guard = guardWith();
     const handle = await guard.run(runReq(), () => new Promise<DeskRunOutcome>(() => {}));
     const realSetTimeout = globalThis.setTimeout;
-    // Shorten only the 10-second clean-up bound for this test.
+    // Shorten only the 10-second clean-up bound for this test. Cast justified:
+    // the wrapper has setTimeout's call signature but not Bun's extra members.
     globalThis.setTimeout = ((fn: () => void, ms?: number) =>
       realSetTimeout(fn, ms === 10_000 ? 5 : ms)) as typeof setTimeout;
     try {
@@ -526,5 +551,134 @@ describe("DeskGuard.run", () => {
     expect(again.ack.replay).toBeUndefined();
     await again.finished;
     expect(ranAgain).toBe(true);
+  });
+});
+
+describe("DeskGuard.run: stopping cleanly", () => {
+  it("finishes cancelled even when the executor reports another status", async () => {
+    const guard = guardWith();
+    const handle = await guard.run(runReq(), async (ctx) => {
+      await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve, { once: true }));
+      return { status: "failed", error: { code: "TIMEOUT", message: "x" }, stepCount: 2 };
+    });
+    guard.cancel(handle.ack.jobId);
+    expect(await handle.finished).toMatchObject({ status: "cancelled", stepCount: 2 });
+  });
+
+  it("reports a cancelled in-flight action as cancelled, not as a timeout", async () => {
+    const slow: DeskBackend = {
+      kind: "slow",
+      actions: DESK_V2_ACTION_TYPES,
+      act: () => new Promise((resolve) => setTimeout(() => resolve({ ok: true }), 200)),
+    };
+    const guard = guardWith({}, slow);
+    let inFlight: Promise<unknown> | undefined;
+    const handle = await guard.run(runReq(), async (ctx) => {
+      inFlight = ctx.act({ type: "screenshot" }, { stepId: "s1" });
+      await inFlight;
+      return { status: "cancelled", stepCount: 1 };
+    });
+    await sleep(5);
+    guard.cancel(handle.ack.jobId);
+    expect(await inFlight).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE", detail: { reason: "cancelled" } },
+    });
+    await handle.finished;
+  });
+
+  it("keeps the session busy while a stopped job's provider call is still running", async () => {
+    let finishCall!: () => void;
+    const stuck: DeskBackend = {
+      kind: "stuck",
+      actions: DESK_V2_ACTION_TYPES,
+      act: () =>
+        new Promise((resolve) => {
+          finishCall = () => resolve({ ok: true });
+        }),
+    };
+    const guard = guardWith({}, stuck);
+    const handle = await guard.run(runReq(), (ctx) => {
+      void ctx.act({ type: "screenshot" }, { stepId: "s1" });
+      return new Promise<DeskRunOutcome>(() => {});
+    });
+    await sleep(5);
+    guard.killRuns();
+    await handle.finished;
+    expect(guard.runningJob("default")).toBe(handle.ack.jobId);
+    expect((await guard.run(runReq(), async () => done())).ack.error?.code).toBe(
+      "DESK_UNAVAILABLE",
+    );
+    finishCall();
+    await sleep(1);
+    expect(guard.runningJob("default")).toBeNull();
+  });
+
+  it("releases a session whose provider call never ends after the clean-up bound", async () => {
+    const never: DeskBackend = {
+      kind: "never",
+      actions: DESK_V2_ACTION_TYPES,
+      act: () => new Promise(() => {}),
+    };
+    const guard = guardWith({}, never);
+    const handle = await guard.run(runReq(), (ctx) => {
+      void ctx.act({ type: "screenshot" }, { stepId: "s1" });
+      return new Promise<DeskRunOutcome>(() => {});
+    });
+    await sleep(5);
+    const realSetTimeout = globalThis.setTimeout;
+    // Shorten only the 10-second clean-up bound. Cast justified: the wrapper
+    // has setTimeout's call signature but not Bun's extra members.
+    globalThis.setTimeout = ((fn: () => void, ms?: number) =>
+      realSetTimeout(fn, ms === 10_000 ? 5 : ms)) as typeof setTimeout;
+    try {
+      guard.killRuns();
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    await handle.finished;
+    await sleep(20);
+    expect(guard.runningJob("default")).toBeNull();
+  });
+
+  it("does not call the backend when the job stopped while paths were resolved", async () => {
+    const backend = createMemoryDeskBackend();
+    const guard = guardWith({ allowShell: () => true }, backend);
+    const handle = await guard.run(runReq({ allowShell: true }), async (ctx) => {
+      const pending = ctx.act(
+        { type: "write_file", path: "late.txt", content: "x" },
+        { stepId: "w" },
+      );
+      guard.cancel(ctx.request.jobId);
+      expect(await pending).toMatchObject({ error: { code: "DESK_UNAVAILABLE" } });
+      return { status: "cancelled", stepCount: 1 };
+    });
+    await handle.finished;
+    expect(backend.calls).toHaveLength(0);
+  });
+
+  it("ignores a step timeout that is not a positive number", async () => {
+    const guard = guardWith();
+    const handle = await guard.run(runReq({ stepTimeoutMs: 2000 }), async (ctx) => {
+      for (const timeoutMs of [0, -1, Number.NaN]) {
+        expect((await ctx.act({ type: "screenshot" }, { stepId: "s", timeoutMs })).ok).toBe(true);
+      }
+      return done(1);
+    });
+    expect((await handle.finished)?.status).toBe("succeeded");
+  });
+});
+
+describe("act replays per caller version", () => {
+  it("gives a version 2 caller the version 2 shape of a result a v3 caller stored", async () => {
+    const guard = createDeskGuard(createMemoryDeskBackend(), { workspaceFolder: folder });
+    const action: DeskAction = { type: "click", target: { by: "ref", ref: "missing" } };
+    const v3 = await guard.act(req(action, { idempotencyKey: "same", deskContractVersion: 3 }));
+    expect(v3.error?.detail).toBeDefined();
+    const v2 = await guard.act(req(action, { idempotencyKey: "same" }));
+    expect(v2.error).toEqual({
+      code: "TARGET_NOT_FOUND",
+      message: "no element matches the target",
+    });
   });
 });

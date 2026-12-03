@@ -119,19 +119,19 @@ export const DESK_V2_ERROR_CODE_OF: Readonly<Record<DeskV3ErrorCode, DeskV2Error
 };
 
 export function isDeskErrorCode(value: unknown): value is DeskErrorCode {
-  return typeof value === "string" && (DESK_ERROR_CODES as readonly string[]).includes(value);
+  return DESK_ERROR_CODES.some((code) => code === value);
 }
 
 export function isDeskV3ErrorCode(value: unknown): value is DeskV3ErrorCode {
-  return typeof value === "string" && (DESK_V3_ERROR_CODES as readonly string[]).includes(value);
+  return DESK_V3_ERROR_CODES.some((code) => code === value);
 }
 
 export function isDeskActionType(value: unknown): value is DeskActionType {
-  return typeof value === "string" && (DESK_ACTION_TYPES as readonly string[]).includes(value);
+  return DESK_ACTION_TYPES.some((type) => type === value);
 }
 
 export function isDeskV2ActionType(value: unknown): value is DeskV2ActionType {
-  return typeof value === "string" && (DESK_V2_ACTION_TYPES as readonly string[]).includes(value);
+  return DESK_V2_ACTION_TYPES.some((type) => type === value);
 }
 
 /** The code a caller sees: unchanged for v3 callers, mapped for everyone else. */

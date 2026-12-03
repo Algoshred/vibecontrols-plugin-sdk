@@ -59,6 +59,9 @@ describe("the suite catches a broken desk", () => {
     return found;
   };
 
+  // The casts below are justified: these desks deliberately return values the
+  // types forbid (a TRUSTED provenance, an unknown code) to prove the suite
+  // rejects them.
   it("fails a desk that drops provenance or answers unknown codes", async () => {
     const s = broken({ act: async () => ({ ok: true, provenance: "TRUSTED" }) as never });
     await expect(byName("labels every result").run(s)).rejects.toThrow("provenance");
@@ -383,6 +386,23 @@ describe("in-memory backend", () => {
     expect((await act(g, { type: "screenshot" })).screenshotPng).toBeInstanceOf(Uint8Array);
     expect(b.kind).toBe("memory");
     expect(b.fixtures.registeredApps).toContain("notepad.exe");
+  });
+
+  it("collects a scoped subtree whatever order the fixture lists it in", async () => {
+    const fixtures = defaultMemoryDeskFixtures();
+    const root = fixtures.nodes[0];
+    if (!root) throw new Error("fixture has no root");
+    const grandchild = { ...root, ref: "n9", role: "Text", depth: 2, parentRef: "n8" };
+    const child = { ...root, ref: "n8", role: "Pane", depth: 1, parentRef: "n1" };
+    const { g } = guard(
+      createMemoryDeskBackend({ fixtures: { nodes: [grandchild, root, child] } }),
+    );
+    const r = await act(g, { type: "snapshot", scope: { target: { by: "ref", ref: "n1" } } });
+    expect(isDeskTreeSnapshot(r.snapshot) && r.snapshot.nodes.map((x) => x.ref).sort()).toEqual([
+      "n1",
+      "n8",
+      "n9",
+    ]);
   });
 
   it("does not change the fixture objects a test passes in", async () => {
