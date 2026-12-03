@@ -63,9 +63,9 @@ const req = (action: DeskAction, over: Partial<DeskActRequest> = {}): DeskActReq
 });
 
 describe("desk contract", () => {
-  it("lists the spec vocabulary and error codes", () => {
-    expect(DESK_ACTION_TYPES).toHaveLength(12);
-    expect(DESK_ERROR_CODES).toHaveLength(10);
+  it("lists the spec vocabulary and error codes (12 + 12 actions, 10 + 5 codes since v3)", () => {
+    expect(DESK_ACTION_TYPES).toHaveLength(24);
+    expect(DESK_ERROR_CODES).toHaveLength(15);
   });
 });
 

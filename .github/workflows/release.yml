@@ -70,5 +70,6 @@ jobs:
       registry: npm
       package-name: ${{ needs.publish.outputs.package-name }}
       version: ${{ needs.publish.outputs.version }}
-      # The tarball must still carry one .d.ts per entry point (21 in 2026.601.1).
-      smoke-command: test "$(tar -tzf "$PACKAGE_TARBALL" | grep -c '\.d\.ts$')" -ge 21
+      # The tarball must still carry one .d.ts per entry point (21 in 2026.601.1;
+      # 23 since desk contract v3 added desk-types and desk/testing, BOFF-18232).
+      smoke-command: test "$(tar -tzf "$PACKAGE_TARBALL" | grep -c '\.d\.ts$')" -ge 23

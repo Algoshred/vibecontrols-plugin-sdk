@@ -52,6 +52,14 @@
       "import": "./dist/desk/index.js",
       "types": "./dist/desk/index.d.ts"
     },
+    "./desk-types": {
+      "import": "./dist/desk-types/index.js",
+      "types": "./dist/desk-types/index.d.ts"
+    },
+    "./desk/testing": {
+      "import": "./dist/desk/testing.js",
+      "types": "./dist/desk/testing.d.ts"
+    },
     "./subprocess": {
       "import": "./dist/subprocess/index.js",
       "types": "./dist/subprocess/index.d.ts"
