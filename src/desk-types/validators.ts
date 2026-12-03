@@ -949,9 +949,12 @@ function parseCheckpoint(value: unknown): DeskParseResult<DeskRunCheckpoint> {
   return parsed.ok ? ok(parsed.value) : bad(`checkpoint.${parsed.error}`);
 }
 
-function parseSecretRefs(value: unknown): DeskParseResult<Array<{ stepId: string; ref: string }>> {
-  if (!Array.isArray(value) || value.length > L3.runSecretRefs) {
-    return bad(`secretRefs must be at most ${L3.runSecretRefs} entries`);
+function parseSecretRefs(
+  value: unknown,
+  max: number = L3.runSecretRefs,
+): DeskParseResult<Array<{ stepId: string; ref: string }>> {
+  if (!Array.isArray(value) || value.length > max) {
+    return bad(`secretRefs must be at most ${max} entries`);
   }
   const out: Array<{ stepId: string; ref: string }> = [];
   for (const [i, entry] of value.entries()) {
@@ -1033,10 +1036,17 @@ export function parseDeskCancelRequest(value: unknown): DeskParseResult<DeskCanc
 
 export function parseDeskResumeRequest(value: unknown): DeskParseResult<DeskResumeRequest> {
   if (!isObject(value)) return bad("request must be an object");
-  return all({
+  const parsed = all({
     jobId: str(value, "jobId", L3.idChars),
     fencingToken: token(value, "fencingToken"),
+    secretRefs:
+      value["secretRefs"] === undefined
+        ? ok(undefined)
+        : parseSecretRefs(value["secretRefs"], L3.resumeSecretRefs),
   });
+  if (!parsed.ok) return parsed;
+  const { jobId, fencingToken, secretRefs } = parsed.value;
+  return ok(withOptional<DeskResumeRequest>({ jobId, fencingToken }, { secretRefs }));
 }
 
 // ---------------------------------------------------------------------------

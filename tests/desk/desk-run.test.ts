@@ -473,6 +473,61 @@ describe("DeskGuard.run", () => {
     ).toBe("STALE_FENCING_TOKEN");
   });
 
+  it("hands back a takeover during a secret fill with one fresh reference for that step", async () => {
+    const guard = guardWith();
+    const handle = await guard.run(
+      runReq({
+        deskId: "s2",
+        fencingToken: "5",
+        secretRefs: [
+          { stepId: "pw", ref: "r1" },
+          { stepId: "later", ref: "r9" },
+        ],
+      }),
+      async (ctx) => {
+        expect(ctx.secretRef("pw")).toBe("r1");
+        expect(ctx.secretRef("none")).toBeUndefined();
+        // The person takes over after "pw" redeemed r1.
+        guard.raiseFence("s2", "8");
+        // A refused hand back changes nothing.
+        expect(
+          guard.resume(ctx.request.jobId, "8", [
+            { stepId: "pw", ref: "r2" },
+            { stepId: "later", ref: "r3" },
+          ]),
+        ).toMatchObject({ ok: false, error: { code: "DESK_OFFLINE" } });
+        expect(guard.resume(ctx.request.jobId, "8", [{ stepId: "", ref: "r2" }])).toMatchObject({
+          ok: false,
+        });
+        expect(guard.resume(ctx.request.jobId, "7", [{ stepId: "pw", ref: "r2" }])).toMatchObject({
+          ok: false,
+          error: { code: "STALE_FENCING_TOKEN" },
+        });
+        expect(ctx.secretRef("pw")).toBe("r1");
+        expect(ctx.fencingToken()).toBe(5n);
+        // The accepted hand back swaps in the fresh reference; other steps keep theirs.
+        expect(guard.resume(ctx.request.jobId, "8", [{ stepId: "pw", ref: "r2" }])).toEqual({
+          ok: true,
+        });
+        expect(ctx.secretRef("pw")).toBe("r2");
+        expect(ctx.secretRef("later")).toBe("r9");
+        return done(2);
+      },
+    );
+    expect((await handle.finished)?.status).toBe("succeeded");
+    // A hand back with no reference keeps the run's references.
+    const plain = await guard.run(
+      runReq({ deskId: "s3", fencingToken: "5", secretRefs: [{ stepId: "pw", ref: "r1" }] }),
+      async (ctx) => {
+        guard.raiseFence("s3", "6");
+        expect(guard.resume(ctx.request.jobId, "6")).toEqual({ ok: true });
+        expect(ctx.secretRef("pw")).toBe("r1");
+        return done(1);
+      },
+    );
+    expect((await plain.finished)?.status).toBe("succeeded");
+  });
+
   it("cancels: the signal aborts, the executor may clean up, and it finishes cancelled", async () => {
     const guard = guardWith();
     let started!: () => void;
