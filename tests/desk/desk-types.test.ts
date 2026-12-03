@@ -803,6 +803,34 @@ describe("parseDeskRunRequest", () => {
     expect(err(parseDeskResumeRequest({ jobId: "j", fencingToken: "x" }))).toContain(
       "decimal string",
     );
+    // After a takeover during a secret fill: one fresh reference for the interrupted step.
+    expect<unknown>(
+      ok(
+        parseDeskResumeRequest({
+          jobId: "j",
+          fencingToken: "9",
+          secretRefs: [{ stepId: "pw", ref: "r2" }],
+        }),
+      ),
+    ).toEqual({ jobId: "j", fencingToken: "9", secretRefs: [{ stepId: "pw", ref: "r2" }] });
+    expect(
+      err(
+        parseDeskResumeRequest({
+          jobId: "j",
+          fencingToken: "9",
+          secretRefs: [
+            { stepId: "a", ref: "r1" },
+            { stepId: "b", ref: "r2" },
+          ],
+        }),
+      ),
+    ).toContain("at most 1 entries");
+    expect(
+      err(parseDeskResumeRequest({ jobId: "j", fencingToken: "9", secretRefs: [{ stepId: "a" }] })),
+    ).toContain("secretRefs[0].ref");
+    expect(
+      err(parseDeskResumeRequest({ jobId: "j", fencingToken: "9", secretRefs: "r" })),
+    ).toContain("secretRefs must be");
   });
 });
 

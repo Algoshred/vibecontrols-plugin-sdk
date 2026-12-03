@@ -164,6 +164,13 @@ export interface DeskRunContext {
   fencingToken(): bigint;
   /** True when the session's fence rose above the job's token: a takeover or pause on input. */
   fenced(): boolean;
+  /**
+   * The one-time secret reference a `secret_fill` step uses now: the run's
+   * `secretRefs` entry for the step, or the fresh one a hand back delivered
+   * after a takeover interrupted that step (contract section 10.1).
+   * Undefined when the step has none.
+   */
+  secretRef(stepId: string): string | undefined;
   /** One action through the per-action guard, with the job's token and the run's shell rule. */
   act(action: DeskAction, step: DeskRunStep): Promise<DeskActResult>;
 }
@@ -211,8 +218,17 @@ export interface DeskGuard {
   ): Promise<DeskRunHandle>;
   /** v3: stop a job between actions; it finishes `cancelled` within 10 seconds. False when no such job runs. */
   cancel(jobId: string): boolean;
-  /** v3: hand a paused job back. `token` must be the session's highest fence and above the job's. */
-  resume(jobId: string, token: bigint | string): { ok: true } | { ok: false; error: DeskActError };
+  /**
+   * v3: hand a paused job back. `token` must be the session's highest fence
+   * and above the job's. `secretRefs` (at most one entry) replaces the spent
+   * reference of the interrupted `secret_fill` step (contract section 10.1);
+   * it is applied only when the resume is accepted.
+   */
+  resume(
+    jobId: string,
+    token: bigint | string,
+    secretRefs?: ReadonlyArray<{ stepId: string; ref: string }>,
+  ): { ok: true } | { ok: false; error: DeskActError };
   /** v3: the kill switch was pressed. Every running job stops now and finishes `failed` with `KILL_SWITCH`. */
   killRuns(): number;
   /** v3: the job running on a session, or null. */
@@ -305,6 +321,8 @@ interface RunningJob {
    * busy until these finish (or the clean-up bound passes).
    */
   inFlight: number;
+  /** The current one-time secret reference of each `secret_fill` step, by step id. */
+  secretRefs: Map<string, string>;
   /** Called when a backend call of this job ends. */
   callEnded(): void;
   settle(outcome: DeskRunOutcome): void;
@@ -511,7 +529,25 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     if (highest === undefined || token > highest) fences.set(deskId, token);
   }
 
-  /** The pre-flight checks of contract section 7.1, after the fence. */
+  /**
+   * The first two pre-flight checks of contract section 7.1: the kill switch,
+   * then remote control. They come before the fence and before an idempotent
+   * replay, so a machine whose owner stopped it answers `KILL_SWITCH` or
+   * `LOCAL_CONSENT_OFF` whatever else is wrong with the request. A replay is
+   * refused too while either is on; the job's own `finished` result still
+   * reports how it ended.
+   */
+  function ownerStop(): DeskActError | null {
+    if (options.killSwitchEngaged?.()) {
+      return { code: "KILL_SWITCH", message: "the kill switch is engaged" };
+    }
+    if (options.consentGranted && !options.consentGranted()) {
+      return { code: "LOCAL_CONSENT_OFF", message: "remote control is off on this machine" };
+    }
+    return null;
+  }
+
+  /** The pre-flight checks of contract section 7.1 that follow the fence. */
   function admit(
     request: DeskRunRequest,
     requirements: DeskRunRequirements,
@@ -519,10 +555,6 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
   ): DeskActError | null {
     const refuse = (code: DeskErrorCode, message: string, detail?: Record<string, unknown>) =>
       detail ? { code, message, detail } : { code, message };
-    if (options.killSwitchEngaged?.()) return refuse("KILL_SWITCH", "the kill switch is engaged");
-    if (options.consentGranted && !options.consentGranted()) {
-      return refuse("LOCAL_CONSENT_OFF", "remote control is off on this machine");
-    }
     if (!options.subjectApproved?.(request.subject)) {
       return refuse(
         "CONSENT_REQUIRED",
@@ -609,6 +641,7 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       steps: new Set(),
       timers: [],
       inFlight: 0,
+      secretRefs: new Map((request.secretRefs ?? []).map((entry) => [entry.stepId, entry.ref])),
       callEnded() {
         job.inFlight -= 1;
         if (settled && job.inFlight === 0) releaseSession();
@@ -648,6 +681,7 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       signal: job.controller.signal,
       fencingToken: () => job.token,
       fenced: () => (fences.get(job.deskId) ?? job.token) > job.token,
+      secretRef: (stepId) => job.secretRefs.get(stepId),
       async act(action, step) {
         job.steps.add(step.stepId);
         if (job.controller.signal.aborted) return stoppedResult(job);
@@ -730,6 +764,10 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     ) {
       return refused({ code: "TIMEOUT", message: "timeoutMs is outside the allowed range" });
     }
+    // Contract section 7.1 order: kill switch, remote control, fence, then
+    // the rest in admit(). The checks above only reject a malformed request.
+    const stop = ownerStop();
+    if (stop) return refused(stop);
     const highest = fences.get(request.deskId);
     if (highest !== undefined && token < highest) {
       return refused({
@@ -777,10 +815,23 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
   function resume(
     jobId: string,
     value: bigint | string,
+    secretRefs: ReadonlyArray<{ stepId: string; ref: string }> = [],
   ): { ok: true } | { ok: false; error: DeskActError } {
     const job = jobs.get(jobId);
     if (!job)
       return { ok: false, error: { code: "DESK_UNAVAILABLE", message: "no such running job" } };
+    if (
+      secretRefs.length > DESK_V3_LIMITS.resumeSecretRefs ||
+      secretRefs.some((entry) => !entry.stepId || !entry.ref)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "DESK_OFFLINE",
+          message: `a hand back carries at most ${DESK_V3_LIMITS.resumeSecretRefs} fresh secret reference, with its step`,
+        },
+      };
+    }
     const token = toToken(value);
     const highest = fences.get(job.deskId);
     if (token === null || highest === undefined || token !== highest || token <= job.token) {
@@ -793,6 +844,7 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       };
     }
     job.token = token;
+    for (const entry of secretRefs) job.secretRefs.set(entry.stepId, entry.ref);
     return { ok: true };
   }
 

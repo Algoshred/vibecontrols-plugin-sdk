@@ -266,6 +266,8 @@ export const DESK_V3_LIMITS = {
   runSteps: 500,
   /** SDK: `secretRefs` entries; one per `secret_fill` step at most. */
   runSecretRefs: 500,
+  /** `desk.resume` `secretRefs`: one fresh reference, for the interrupted step (section 10.1). */
+  resumeSecretRefs: 1,
   /** SDK: identifiers, refs and hashes. */
   idChars: 256,
   /** SDK: apps one consent subject may name. */

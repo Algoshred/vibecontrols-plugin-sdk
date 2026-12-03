@@ -380,6 +380,13 @@ export interface DeskCancelRequest {
 export interface DeskResumeRequest {
   jobId: string;
   fencingToken: string;
+  /**
+   * After a takeover during a `secret_fill` whose reference was already
+   * redeemed: one fresh one-time reference for the step `paused` named. The
+   * desk uses it in place of the spent one when it re-runs the step. Absent
+   * otherwise (section 10.1).
+   */
+  secretRefs?: Array<{ stepId: string; ref: string }>;
 }
 
 // ---------------------------------------------------------------------------
