@@ -519,11 +519,22 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     if (options.consentGranted && !options.consentGranted()) {
       return fail("LOCAL_CONSENT_OFF", "remote control is off on this machine");
     }
-    const refused = route(request.action);
+    // Snapshot the action and any window binding before awaiting path
+    // confinement so in-process mutation cannot diverge check from dispatch.
+    const rawAction = request.action;
+    const expectedWindow =
+      rawAction.type === "type" && rawAction.expectedWindow !== undefined
+        ? { ...rawAction.expectedWindow }
+        : undefined;
+    const action: DeskAction =
+      rawAction.type === "type" && expectedWindow !== undefined
+        ? { ...rawAction, expectedWindow }
+        : { ...rawAction };
+    const refused = route(action);
     if (refused) return refused;
     let paths: ConfinedPaths | DeskActResult;
     try {
-      paths = await confine(request.action);
+      paths = await confine(action);
     } catch {
       return fail("DESK_OFFLINE", "the workspace folder is not available");
     }
@@ -553,10 +564,10 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
         signal: controller.signal,
         paths,
       };
-      if (request.action.type === "type" && request.action.expectedWindow !== undefined) {
-        actContext.expectedWindow = request.action.expectedWindow;
+      if (expectedWindow !== undefined) {
+        actContext.expectedWindow = expectedWindow;
       }
-      const call = backend.act(request.action, actContext);
+      const call = backend.act(action, actContext);
       if (parent) {
         parent.inFlight += 1;
         const ended = () => parent.callEnded();

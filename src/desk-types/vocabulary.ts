@@ -105,18 +105,20 @@ function ownData(obj: object, key: string): { present: boolean; value: unknown }
 /**
  * Resolve password-field classification fail-closed (DR10): reads only own data
  * descriptors (never inherited properties or getters); any `"secret"` or legacy
- * `secret: true` wins even if both fields are present; if modern `fieldSecret`
- * is present (even if unrecognized), legacy `secret: false` is never used as a
- * fallback; absent or unrecognized values default to `"unknown"`.
+ * `secret: true` wins even if both fields are present; whenever the modern
+ * `fieldSecret` key is present as an own property (even if accessor, undefined,
+ * or unrecognized), legacy `secret: false` is never used as a fallback; absent
+ * or unrecognized values default to `"unknown"`.
  */
 export function resolveDeskFieldSecret(input: {
   fieldSecret?: DeskFieldSecret;
   secret?: boolean;
 }): DeskFieldSecret {
+  const hasModern = Object.hasOwn(input, "fieldSecret");
   const fs = ownData(input, "fieldSecret");
   const sec = ownData(input, "secret");
   if (fs.value === "secret" || sec.value === true) return "secret";
-  if (fs.present && fs.value !== undefined) {
+  if (hasModern) {
     return fs.value === "plain" ? "plain" : "unknown";
   }
   if (sec.value === false) return "plain";

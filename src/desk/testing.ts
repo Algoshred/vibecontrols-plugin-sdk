@@ -560,10 +560,19 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
           assertRecordingVisible("showViewing(null) clear");
         }
       } finally {
-        unsub?.();
-        s.backend.showIndicator?.(null);
-        s.backend.showViewing?.(null);
-        s.backend.showRecording(null);
+        const cleanups: Array<() => void> = [
+          () => unsub?.(),
+          () => s.backend.showIndicator?.(null),
+          () => s.backend.showViewing?.(null),
+          () => s.backend.showRecording?.(null),
+        ];
+        for (const fn of cleanups) {
+          try {
+            fn();
+          } catch {
+            // Attempt every teardown step independently so showRecording(null) always runs.
+          }
+        }
       }
       check(
         s.currentRecordingIndicator() === null,

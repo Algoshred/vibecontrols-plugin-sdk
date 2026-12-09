@@ -1155,14 +1155,13 @@ function timestamp(fields: Fields, key: string): DeskParseResult<string> {
 const STRICT_ISO_TIMESTAMP =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
 
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1) return false;
-  const check = new Date(Date.UTC(year, month - 1, day));
-  return (
-    check.getUTCFullYear() === year &&
-    check.getUTCMonth() === month - 1 &&
-    check.getUTCDate() === day
-  );
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const maxDay = month === 2 && leap ? 29 : (DAYS_IN_MONTH[month - 1] ?? 0);
+  return day <= maxDay;
 }
 
 function strictIsoTimestamp(fields: Fields, key: string): DeskParseResult<string> {
@@ -1541,6 +1540,18 @@ export function parseDeskProviderRecordInput(
       );
     }
     case "text": {
+      const hasModern = Object.hasOwn(value, "fieldSecret");
+      const modernDesc = hasModern
+        ? Object.getOwnPropertyDescriptor(value, "fieldSecret")
+        : undefined;
+      if (hasModern && (!modernDesc || !("value" in modernDesc))) {
+        return bad("fieldSecret must be a data property");
+      }
+      const hasLegacy = Object.hasOwn(value, "secret");
+      const legacyDesc = hasLegacy ? Object.getOwnPropertyDescriptor(value, "secret") : undefined;
+      if (hasLegacy && (!legacyDesc || !("value" in legacyDesc))) {
+        return bad("secret must be a data property");
+      }
       const p = all({
         text: str(value, "text", L3.recordTextChars),
         fieldSecret: optOneOf(value, "fieldSecret", DESK_FIELD_SECRET_VALUES),
@@ -1550,7 +1561,8 @@ export function parseDeskProviderRecordInput(
       const { text, fieldSecret, secret } = p.value;
       if (
         (fieldSecret === "secret" && secret === false) ||
-        (fieldSecret === "plain" && secret === true)
+        (fieldSecret === "plain" && secret === true) ||
+        (hasModern && fieldSecret === undefined && secret === false)
       ) {
         return bad("fieldSecret and secret conflict");
       }

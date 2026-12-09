@@ -1183,10 +1183,16 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     }) as { fieldSecret?: "plain" };
     expect(resolveDeskFieldSecret(accessorPlain)).toBe("unknown");
     expect(getterCalled).toBe(false);
-    // Present-but-invalid modern fieldSecret must NOT fall back to legacy secret: false.
+    // Present-but-invalid, undefined, or accessor modern fieldSecret must NOT fall back to legacy secret: false.
     expect(
       resolveDeskFieldSecret({ fieldSecret: "invalid" as unknown as "plain", secret: false }),
     ).toBe("unknown");
+    expect(resolveDeskFieldSecret({ fieldSecret: undefined, secret: false })).toBe("unknown");
+    const accessorWithLegacy = Object.defineProperty({ secret: false }, "fieldSecret", {
+      enumerable: true,
+      get: () => "plain",
+    }) as { fieldSecret?: "plain"; secret?: boolean };
+    expect(resolveDeskFieldSecret(accessorWithLegacy)).toBe("unknown");
   });
 
   it("parses every DeskProviderRecordInput variant and drops unknown keys", () => {
@@ -1252,7 +1258,7 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     for (const [input, expected] of good) {
       expect<unknown>(ok(parseDeskProviderRecordInput(input))).toEqual(expected);
     }
-    // Inherited prototype properties and getters must never be copied into parsed output.
+    // Inherited prototype properties must never be copied into parsed output.
     const inheritedText = Object.assign(
       Object.create({ fieldSecret: "plain", secret: false }) as Record<string, unknown>,
       { kind: "text", text: "abc" },
@@ -1261,15 +1267,35 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       kind: "text",
       text: "abc",
     });
-    const getterText: Record<string, unknown> = { kind: "text", text: "abc" };
-    Object.defineProperty(getterText, "fieldSecret", {
+    // Early ISO-8601 years (0000-0099) remain valid calendar dates.
+    expect<unknown>(
+      ok(
+        parseDeskProviderRecordInput({ kind: "key", keys: ["Enter"], at: "0050-01-01T00:00:00Z" }),
+      ),
+    ).toEqual({ kind: "key", keys: ["Enter"], at: "0050-01-01T00:00:00Z" });
+    // Own getters on fieldSecret/secret and fieldSecret: undefined + secret: false are rejected.
+    const getterFieldSecret: Record<string, unknown> = { kind: "text", text: "abc", secret: false };
+    Object.defineProperty(getterFieldSecret, "fieldSecret", {
       enumerable: true,
       get: () => "plain",
     });
-    expect<unknown>(ok(parseDeskProviderRecordInput(getterText))).toEqual({
-      kind: "text",
-      text: "abc",
+    expect(err(parseDeskProviderRecordInput(getterFieldSecret))).toContain("data property");
+    const getterSecret: Record<string, unknown> = { kind: "text", text: "abc" };
+    Object.defineProperty(getterSecret, "secret", {
+      enumerable: true,
+      get: () => false,
     });
+    expect(err(parseDeskProviderRecordInput(getterSecret))).toContain("data property");
+    expect(
+      err(
+        parseDeskProviderRecordInput({
+          kind: "text",
+          text: "abc",
+          fieldSecret: undefined,
+          secret: false,
+        }),
+      ),
+    ).toContain("conflict");
   });
 
   it("refuses malformed DeskProviderRecordInput events", () => {

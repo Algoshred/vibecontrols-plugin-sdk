@@ -447,17 +447,20 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     if (binding.windowTitle !== undefined && focused.title !== binding.windowTitle) return false;
     if (targetNode) {
       if (targetNode.app.toLowerCase() !== binding.app.toLowerCase()) return false;
-      if (
-        targetNode.window?.processName !== undefined &&
-        targetNode.window.processName.toLowerCase() !== binding.processName.toLowerCase()
-      ) {
-        return false;
-      }
-      if (
-        binding.windowTitle !== undefined &&
-        targetNode.window?.title !== undefined &&
-        targetNode.window.title !== binding.windowTitle
-      ) {
+      const appWindows = windows.filter(
+        (w) => w.app.toLowerCase() === targetNode.app.toLowerCase(),
+      );
+      if (targetNode.window) {
+        const proc =
+          targetNode.window.processName ??
+          (appWindows.length === 1 ? appWindows[0]?.processName : undefined);
+        if ((proc ?? "").toLowerCase() !== binding.processName.toLowerCase()) return false;
+        if (binding.windowTitle !== undefined) {
+          const title =
+            targetNode.window.title ?? (appWindows.length === 1 ? appWindows[0]?.title : undefined);
+          if (title !== binding.windowTitle) return false;
+        }
+      } else if (appWindows.length !== 1 || appWindows[0] !== focused) {
         return false;
       }
     }
