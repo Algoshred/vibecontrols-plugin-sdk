@@ -460,6 +460,12 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     return {};
   }
 
+  function hasOwnTrue(value: object | undefined, key: string): boolean {
+    if (!value) return false;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    return desc !== undefined && "value" in desc && desc.value === true;
+  }
+
   /** v3 routing: refuse what the backend cannot do before it is called (DR5). */
   function route(action: DeskAction): DeskActResult | null {
     if (!backend.actions.includes(action.type)) {
@@ -474,7 +480,7 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     } catch {
       return fail("DESK_OFFLINE", `the ${backend.kind} desk did not report its capabilities`);
     }
-    if (needsWindowBinding && caps?.enforcesExpectedWindow !== true) {
+    if (needsWindowBinding && !hasOwnTrue(caps, "enforcesExpectedWindow")) {
       return fail(
         "UNSUPPORTED_ON_DESK",
         `this ${backend.kind} desk cannot enforce expectedWindow on type`,

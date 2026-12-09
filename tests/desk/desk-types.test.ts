@@ -1167,12 +1167,26 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     // Conflicting values fail closed to "secret".
     expect(resolveDeskFieldSecret({ fieldSecret: "plain", secret: true })).toBe("secret");
     expect(resolveDeskFieldSecret({ fieldSecret: "secret", secret: false })).toBe("secret");
-    // Inherited prototype properties are ignored (fail closed to "unknown").
+    // Inherited prototype properties and getters are ignored (fail closed to "unknown").
     const inheritedPlain = Object.create({ fieldSecret: "plain", secret: false }) as {
       fieldSecret?: "plain";
       secret?: boolean;
     };
     expect(resolveDeskFieldSecret(inheritedPlain)).toBe("unknown");
+    let getterCalled = false;
+    const accessorPlain = Object.defineProperty({}, "fieldSecret", {
+      enumerable: true,
+      get() {
+        getterCalled = true;
+        return "plain";
+      },
+    }) as { fieldSecret?: "plain" };
+    expect(resolveDeskFieldSecret(accessorPlain)).toBe("unknown");
+    expect(getterCalled).toBe(false);
+    // Present-but-invalid modern fieldSecret must NOT fall back to legacy secret: false.
+    expect(
+      resolveDeskFieldSecret({ fieldSecret: "invalid" as unknown as "plain", secret: false }),
+    ).toBe("unknown");
   });
 
   it("parses every DeskProviderRecordInput variant and drops unknown keys", () => {
@@ -1238,7 +1252,7 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     for (const [input, expected] of good) {
       expect<unknown>(ok(parseDeskProviderRecordInput(input))).toEqual(expected);
     }
-    // Inherited prototype properties must never be copied into parsed output.
+    // Inherited prototype properties and getters must never be copied into parsed output.
     const inheritedText = Object.assign(
       Object.create({ fieldSecret: "plain", secret: false }) as Record<string, unknown>,
       { kind: "text", text: "abc" },
@@ -1247,20 +1261,36 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       kind: "text",
       text: "abc",
     });
+    const getterText: Record<string, unknown> = { kind: "text", text: "abc" };
+    Object.defineProperty(getterText, "fieldSecret", {
+      enumerable: true,
+      get: () => "plain",
+    });
+    expect<unknown>(ok(parseDeskProviderRecordInput(getterText))).toEqual({
+      kind: "text",
+      text: "abc",
+    });
   });
 
   it("refuses malformed DeskProviderRecordInput events", () => {
+    const sparseKeys = new Array<string>(2);
+    sparseKeys[0] = "Enter";
     const refusals: Array<[unknown, string]> = [
       [null, "record input must be an object"],
       [{ kind: "scroll" }, "unknown record input kind"],
       [{ kind: "pointer", x: 1, y: 1, button: "left", at: "nope" }, "ISO-8601 timestamp"],
       [{ kind: "pointer", x: 1, y: 1, button: "left", at: "Dec 9, 2026" }, "ISO-8601 timestamp"],
+      [
+        { kind: "pointer", x: 1, y: 1, button: "left", at: "2026-02-30T00:00:00Z" },
+        "ISO-8601 timestamp",
+      ],
       [{ kind: "pointer", x: -32768, y: 0, button: "left" }, "x must be an integer"],
       [{ kind: "pointer", x: 32768, y: 0, button: "left" }, "x must be an integer"],
       [{ kind: "pointer", x: 0, y: 1.5, button: "left" }, "y must be an integer"],
       [{ kind: "pointer", x: 0, y: 0, button: "back" }, "button must be one of"],
       [{ kind: "pointer", x: 0, y: 0, button: "left", count: 3 }, "count must be 1 or 2"],
       [{ kind: "key", keys: [] }, "keys must be 1 to 8"],
+      [{ kind: "key", keys: sparseKeys }, "keys must be 1 to 8"],
       [{ kind: "key", keys: Array(9).fill("a") }, "keys must be 1 to 8"],
       [{ kind: "key", keys: ["x".repeat(33)] }, "keys must be 1 to 8"],
       [{ kind: "key", keys: ["ctrl\n"] }, "keys must be 1 to 8"],

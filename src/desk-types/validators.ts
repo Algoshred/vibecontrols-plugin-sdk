@@ -61,9 +61,11 @@ type Fields = Record<string, unknown>;
 const isObject = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** Read only an own property so prototype-chain inheritance can never supply values. */
-const own = (fields: Fields, key: string): unknown =>
-  Object.hasOwn(fields, key) ? fields[key] : undefined;
+/** Read only an own data property so neither prototype inheritance nor getters can supply values. */
+const own = (fields: Fields, key: string): unknown => {
+  const desc = Object.getOwnPropertyDescriptor(fields, key);
+  return desc !== undefined && "value" in desc ? desc.value : undefined;
+};
 
 const ok = <T>(value: T): DeskParseResult<T> => ({ ok: true, value });
 const bad = <T>(error: string): DeskParseResult<T> => ({ ok: false, error });
@@ -1151,12 +1153,37 @@ function timestamp(fields: Fields, key: string): DeskParseResult<string> {
 }
 
 const STRICT_ISO_TIMESTAMP =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
 
 function strictIsoTimestamp(fields: Fields, key: string): DeskParseResult<string> {
   const at = str(fields, key, 64);
   if (!at.ok) return at;
-  if (!STRICT_ISO_TIMESTAMP.test(at.value) || Number.isNaN(Date.parse(at.value))) {
+  const m = STRICT_ISO_TIMESTAMP.exec(at.value);
+  if (!m) return bad(`${key} must be an ISO-8601 timestamp`);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    !isValidCalendarDate(year, month, day) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    (m[9] !== undefined && (Number(m[9]) > 23 || Number(m[10]) > 59)) ||
+    Number.isNaN(Date.parse(at.value))
+  ) {
     return bad(`${key} must be an ISO-8601 timestamp`);
   }
   return at;
@@ -1484,26 +1511,31 @@ export function parseDeskProviderRecordInput(
       );
     }
     case "key": {
-      const keys = own(value, "keys");
-      if (
-        !Array.isArray(keys) ||
-        keys.length === 0 ||
-        keys.length > L3.recordKeysMax ||
-        !keys.every(
-          (k): k is string =>
-            typeof k === "string" &&
-            k.length > 0 &&
-            k.length <= L3.recordKeyChars &&
-            !hasUnsafeDisplayChar(k),
-        )
-      ) {
+      const rawKeys = own(value, "keys");
+      if (!Array.isArray(rawKeys) || rawKeys.length === 0 || rawKeys.length > L3.recordKeysMax) {
         return bad(
           `keys must be 1 to ${L3.recordKeysMax} non-empty key names of at most ${L3.recordKeyChars} characters`,
         );
       }
+      const keys: string[] = [];
+      for (let i = 0; i < rawKeys.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(rawKeys, i);
+        const k: unknown = desc !== undefined && "value" in desc ? desc.value : undefined;
+        if (
+          typeof k !== "string" ||
+          k.length === 0 ||
+          k.length > L3.recordKeyChars ||
+          hasUnsafeDisplayChar(k)
+        ) {
+          return bad(
+            `keys must be 1 to ${L3.recordKeysMax} non-empty key names of at most ${L3.recordKeyChars} characters`,
+          );
+        }
+        keys.push(k);
+      }
       return ok(
         withOptional<Extract<DeskProviderRecordInput, { kind: "key" }>>(
-          { kind, keys: [...keys] },
+          { kind, keys },
           { at: at.value },
         ),
       );

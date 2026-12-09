@@ -96,22 +96,30 @@ export const DESK_INDICATOR_MODES = [
   "recording",
 ] as const satisfies readonly DeskIndicatorMode[];
 
+function ownData(obj: object, key: string): { present: boolean; value: unknown } {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (desc === undefined || !("value" in desc)) return { present: false, value: undefined };
+  return { present: true, value: desc.value };
+}
+
 /**
  * Resolve password-field classification fail-closed (DR10): reads only own data
- * properties (never inherited prototype properties); any `"secret"` or legacy
- * `secret: true` wins even if both fields are present; absent or unrecognized
- * values default to `"unknown"`.
+ * descriptors (never inherited properties or getters); any `"secret"` or legacy
+ * `secret: true` wins even if both fields are present; if modern `fieldSecret`
+ * is present (even if unrecognized), legacy `secret: false` is never used as a
+ * fallback; absent or unrecognized values default to `"unknown"`.
  */
 export function resolveDeskFieldSecret(input: {
   fieldSecret?: DeskFieldSecret;
   secret?: boolean;
 }): DeskFieldSecret {
-  const fieldSecret = Object.hasOwn(input, "fieldSecret") ? input.fieldSecret : undefined;
-  const secret = Object.hasOwn(input, "secret") ? input.secret : undefined;
-  if (fieldSecret === "secret" || secret === true) return "secret";
-  if (fieldSecret === "plain") return "plain";
-  if (fieldSecret === "unknown") return "unknown";
-  if (secret === false) return "plain";
+  const fs = ownData(input, "fieldSecret");
+  const sec = ownData(input, "secret");
+  if (fs.value === "secret" || sec.value === true) return "secret";
+  if (fs.present && fs.value !== undefined) {
+    return fs.value === "plain" ? "plain" : "unknown";
+  }
+  if (sec.value === false) return "plain";
   return "unknown";
 }
 

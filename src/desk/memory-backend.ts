@@ -434,7 +434,10 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     return windows.filter((w) => w.app === app && (title === undefined || w.title === title));
   }
 
-  function matchesExpectedWindow(binding: DeskWindowBinding): boolean {
+  function matchesExpectedWindow(
+    binding: DeskWindowBinding,
+    targetNode: MemoryDeskNode | null,
+  ): boolean {
     const focused = windows.find((w) => w.focused && w.state !== "minimized");
     if (!focused) return false;
     if (focused.app.toLowerCase() !== binding.app.toLowerCase()) return false;
@@ -442,6 +445,22 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       return false;
     }
     if (binding.windowTitle !== undefined && focused.title !== binding.windowTitle) return false;
+    if (targetNode) {
+      if (targetNode.app.toLowerCase() !== binding.app.toLowerCase()) return false;
+      if (
+        targetNode.window?.processName !== undefined &&
+        targetNode.window.processName.toLowerCase() !== binding.processName.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        binding.windowTitle !== undefined &&
+        targetNode.window?.title !== undefined &&
+        targetNode.window.title !== binding.windowTitle
+      ) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -455,13 +474,13 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       case "scroll":
         return withOne(action.target, () => shot());
       case "type":
-        if (action.expectedWindow && !matchesExpectedWindow(action.expectedWindow)) {
-          return failure(
-            "ORIGIN_MISMATCH",
-            `the focused window does not match ${action.expectedWindow.app}`,
-          );
-        }
         return withOne(action.target, (n) => {
+          if (action.expectedWindow && !matchesExpectedWindow(action.expectedWindow, n)) {
+            return failure(
+              "ORIGIN_MISMATCH",
+              `the target window does not match ${action.expectedWindow.app}`,
+            );
+          }
           if (n && !n.secret) n.value = `${n.value ?? ""}${action.text}`;
           return shot();
         });

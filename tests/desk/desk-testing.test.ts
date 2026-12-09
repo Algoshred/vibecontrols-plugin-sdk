@@ -435,6 +435,16 @@ describe("in-memory backend", () => {
         className: "Notepad",
       },
     };
+    fixtures.nodes.push({
+      ref: "n_other",
+      role: "Edit",
+      name: "Other app input",
+      app: "calc.exe",
+      enabled: true,
+      visible: true,
+      depth: 1,
+      bounds: { x: 0, y: 0, w: 50, h: 20 },
+    });
     const { g } = guard(createMemoryDeskBackend({ fixtures }));
     const found = await act(g, { type: "find", target: { by: "ref", ref: "n2" } });
     expect(found.matches?.[0]?.window).toEqual({
@@ -455,6 +465,19 @@ describe("in-memory backend", () => {
       },
     });
     expect(okType.ok).toBe(true);
+
+    // Target residing in a different app window must be rejected even when notepad.exe is focused.
+    const crossWindowTarget = await act(g, {
+      type: "type",
+      target: { by: "ref", ref: "n_other" },
+      text: "secret",
+      expectedWindow: {
+        app: "notepad.exe",
+        processName: "notepad",
+        windowTitle: "Untitled - Notepad",
+      },
+    });
+    expect(crossWindowTarget.error?.code).toBe("ORIGIN_MISMATCH");
 
     const wrongApp = await act(g, {
       type: "type",
@@ -563,6 +586,16 @@ describe("the record/pick/indicator suite catches broken providers", () => {
       },
     };
     await expect(byName("onRecordInput").run(leaky)).rejects.toThrow("after unsubscribe");
+
+    const missingEmitter: DeskRecordContractSubject = {
+      backend: {
+        kind: "no-emitter",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        onRecordInput: () => () => {},
+      },
+    };
+    await expect(byName("onRecordInput").run(missingEmitter)).rejects.toThrow("emitLocalInput");
   });
 
   it("catches invalid pickPoint and inconsistent capability flags", async () => {
@@ -664,7 +697,26 @@ describe("the record/pick/indicator suite catches broken providers", () => {
       },
       currentRecordingIndicator: () => null,
     };
-    await expect(byName("showRecording").run(brokenRecording)).rejects.toThrow("active recording");
+    await expect(byName("showRecording").run(brokenRecording)).rejects.toThrow("remain active");
+
+    let activeRec: import("../../src/desk/index.js").DeskRecordingState | null = null;
+    const clobberingRecording: DeskRecordContractSubject = {
+      backend: {
+        kind: "clobber-rec",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        showRecording: (state) => {
+          activeRec = state;
+        },
+        showViewing: () => {
+          activeRec = null;
+        },
+      },
+      currentRecordingIndicator: () => activeRec,
+    };
+    await expect(byName("showRecording").run(clobberingRecording)).rejects.toThrow(
+      "showViewing update",
+    );
 
     const controlOnlyIndicator: DeskRecordContractSubject = {
       backend: {

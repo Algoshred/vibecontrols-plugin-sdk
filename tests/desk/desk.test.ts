@@ -284,6 +284,35 @@ describe("createDeskGuard", () => {
     expect((await legacyGuard.act(req({ type: "type", text: "plain" }))).ok).toBe(true);
     expect(legacyCalls).toHaveLength(1);
 
+    // Inherited enforcesExpectedWindow: true on prototype must NOT authorize bound type.
+    const inheritedCaps = Object.assign(
+      Object.create({ enforcesExpectedWindow: true }) as Record<string, unknown>,
+      {
+        actions: [...DESK_ACTION_TYPES],
+        targetKinds: ["ref", "point", "window"],
+        selectorPlatforms: [],
+      },
+    ) as unknown as ReturnType<NonNullable<DeskBackend["capabilities"]>>;
+    const inheritedGuard = createDeskGuard(
+      {
+        ...fake.backend,
+        capabilities: () => inheritedCaps,
+      },
+      { workspaceFolder: folder },
+    );
+    const refusedInherited = await inheritedGuard.act(
+      req(
+        {
+          type: "type",
+          text: "secret",
+          expectedWindow: { app: "notepad.exe", processName: "notepad" },
+        },
+        { deskContractVersion: 3 },
+      ),
+    );
+    expect(refusedInherited.ok).toBe(false);
+    expect(refusedInherited.error?.code).toBe("UNSUPPORTED_ON_DESK");
+
     // Capable backend declaring enforcesExpectedWindow: true receives expectedWindow in DeskActContext.
     const seen: Array<{ expectedWindow?: unknown }> = [];
     const capableGuard = createDeskGuard(

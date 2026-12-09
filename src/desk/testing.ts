@@ -398,7 +398,11 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
   {
     name: "onRecordInput emits valid DeskProviderRecordInput events and stops after unsubscribe",
     async run(s) {
-      if (!s.backend.onRecordInput || !s.emitLocalInput) return;
+      if (!s.backend.onRecordInput) return;
+      check(
+        typeof s.emitLocalInput === "function",
+        "providers implementing onRecordInput must supply emitLocalInput() in DeskRecordContractSubject",
+      );
       const received: DeskProviderRecordInput[] = [];
       const unsubscribe = s.backend.onRecordInput((event) => {
         received.push(event);
@@ -472,18 +476,36 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
       check(timedOut === null, "pickPoint must resolve null when timed out");
 
       if (!s.completePick) return;
-      const pendingClick = s.backend.pickPoint({ timeoutMs: 2_000 });
-      await s.completePick({ x: 320, y: 180, button: "left" });
-      const picked = await pendingClick;
-      check(picked !== null, "pickPoint must resolve non-null when user clicks");
-      const parsed = parseDeskPickPointResult(picked);
-      check(parsed.ok, `pickPoint result invalid: ${parsed.ok ? "" : parsed.error}`);
-      check(picked.x === 320 && picked.y === 180, "pickPoint must return clicked coordinates");
+      const clickController = new AbortController();
+      const pendingClick = s.backend.pickPoint({
+        timeoutMs: 2_000,
+        signal: clickController.signal,
+      });
+      try {
+        await s.completePick({ x: 320, y: 180, button: "left" });
+        const picked = await pendingClick;
+        check(picked !== null, "pickPoint must resolve non-null when user clicks");
+        const parsed = parseDeskPickPointResult(picked);
+        check(parsed.ok, `pickPoint result invalid: ${parsed.ok ? "" : parsed.error}`);
+        check(picked.x === 320 && picked.y === 180, "pickPoint must return clicked coordinates");
+      } finally {
+        clickController.abort();
+        await pendingClick.catch(() => null);
+      }
 
-      const pendingCancel = s.backend.pickPoint({ timeoutMs: 2_000 });
-      await s.completePick(null);
-      const cancelled = await pendingCancel;
-      check(cancelled === null, "pickPoint must resolve null on cancel");
+      const cancelController = new AbortController();
+      const pendingCancel = s.backend.pickPoint({
+        timeoutMs: 2_000,
+        signal: cancelController.signal,
+      });
+      try {
+        await s.completePick(null);
+        const cancelled = await pendingCancel;
+        check(cancelled === null, "pickPoint must resolve null on cancel");
+      } finally {
+        cancelController.abort();
+        await pendingCancel.catch(() => null);
+      }
     },
   },
   {
@@ -500,17 +522,47 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
         since: "2026-12-09T00:00:00.000Z",
         holderKind: "workflow",
       };
-      try {
-        s.backend.showRecording(state);
-        const current = s.currentRecordingIndicator();
+      const assertRecordingVisible = (phase: string) => {
+        const current = s.currentRecordingIndicator?.() ?? null;
         check(
           current !== null &&
             current.recordingId === state.recordingId &&
             current.label === state.label &&
             current.holderKind === state.holderKind,
-          "showRecording must expose the active recording state",
+          `showRecording must remain active during ${phase}`,
         );
+      };
+      let unsub: (() => void) | undefined;
+      try {
+        s.backend.showRecording(state);
+        assertRecordingVisible("activation");
+        if (s.backend.onRecordInput) {
+          unsub = s.backend.onRecordInput(() => {});
+          assertRecordingVisible("active record subscription");
+        }
+        if (s.backend.showIndicator) {
+          s.backend.showIndicator({
+            stewardId: "s-1",
+            stewardName: "Control session",
+            since: "2026-12-09T00:00:00.000Z",
+          });
+          assertRecordingVisible("showIndicator update");
+          s.backend.showIndicator(null);
+          assertRecordingVisible("showIndicator(null) clear");
+        }
+        if (s.backend.showViewing) {
+          s.backend.showViewing({
+            since: "2026-12-09T00:00:00.000Z",
+            viewers: ["person"],
+          });
+          assertRecordingVisible("showViewing update");
+          s.backend.showViewing(null);
+          assertRecordingVisible("showViewing(null) clear");
+        }
       } finally {
+        unsub?.();
+        s.backend.showIndicator?.(null);
+        s.backend.showViewing?.(null);
         s.backend.showRecording(null);
       }
       check(
