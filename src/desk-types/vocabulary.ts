@@ -10,7 +10,9 @@
  */
 import type {
   DeskActionType,
+  DeskFieldSecret,
   DeskGetValue,
+  DeskIndicatorMode,
   DeskMatch,
   DeskSelectorPlatform,
   DeskTargetKind,
@@ -79,6 +81,36 @@ export const DESK_SELECTOR_PLATFORMS = [
   "atspi",
   "css",
 ] as const satisfies readonly DeskSelectorPlatform[];
+
+/** Password-field classifications for native provider text recording (BOFF-19528, DR10). */
+export const DESK_FIELD_SECRET_VALUES = [
+  "secret",
+  "plain",
+  "unknown",
+] as const satisfies readonly DeskFieldSecret[];
+
+/** Supported on-screen indicator modes (BOFF-19528). */
+export const DESK_INDICATOR_MODES = [
+  "control",
+  "viewing",
+  "recording",
+] as const satisfies readonly DeskIndicatorMode[];
+
+/**
+ * Resolve password-field classification fail-closed (DR10): any `"secret"` or
+ * legacy `secret: true` wins, even if both fields are present; absent fields
+ * default to `"unknown"`.
+ */
+export function resolveDeskFieldSecret(input: {
+  fieldSecret?: DeskFieldSecret;
+  secret?: boolean;
+}): DeskFieldSecret {
+  if (input.fieldSecret === "secret" || input.secret === true) return "secret";
+  if (input.fieldSecret === "plain") return "plain";
+  if (input.fieldSecret === "unknown") return "unknown";
+  if (input.secret === false) return "plain";
+  return "unknown";
+}
 
 /** The 10 version 2 error codes, in their original order. */
 export const DESK_V2_ERROR_CODES = [
@@ -293,4 +325,14 @@ export const DESK_V3_LIMITS = {
   keyNameChars: 64,
   recordEventsPerSecond: 10,
   recordCropPixels: 64,
+  /** Max logical keys in one provider/recorder key event (contract section 17.2). */
+  recordKeysMax: 8,
+  /** Max characters per key name in a provider/recorder key event (contract section 17.2). */
+  recordKeyChars: 32,
+  /** Max characters in one provider text input chunk (contract section 17.2). */
+  recordTextChars: 1_000,
+  /** Bounds for `pickPoint` timeout in milliseconds (contract section 17.4). */
+  pickTimeoutMinMs: 1_000,
+  pickTimeoutMaxMs: 119_000,
+  pickTimeoutDefaultMs: 60_000,
 } as const;

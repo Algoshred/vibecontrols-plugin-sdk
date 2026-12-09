@@ -14,12 +14,18 @@ import type {
   DeskBounds,
   DeskCancelRequest,
   DeskCapabilities,
+  DeskImageTarget,
+  DeskIndicatorState,
   DeskInputCommand,
   DeskInputEvent,
   DeskJobError,
   DeskJobEvent,
   DeskJobEventEnvelope,
+  DeskMatchWindow,
+  DeskPickPointResult,
   DeskProviderCapabilities,
+  DeskProviderRecordInput,
+  DeskRecordingState,
   DeskResumeRequest,
   DeskRunCheckpoint,
   DeskRunRequest,
@@ -31,13 +37,15 @@ import type {
   DeskSubject,
   DeskTarget,
   DeskTextTarget,
-  DeskImageTarget,
   DeskV2Action,
   DeskV2Target,
+  DeskWindowBinding,
 } from "./types.js";
 import {
   DESK_ACTION_TYPES,
   DESK_CONTRACT_VERSION,
+  DESK_FIELD_SECRET_VALUES,
+  DESK_INDICATOR_MODES,
   DESK_SELECTOR_PLATFORMS,
   DESK_TARGET_KINDS,
   DESK_V2_LIMITS,
@@ -477,10 +485,16 @@ function parseV2Action(type: DeskV2Action["type"], value: Fields): DeskParseResu
       if (!text.ok) return text;
       const t = optTarget(value);
       if (!t.ok) return t;
+      const expectedWindow =
+        value["expectedWindow"] === undefined
+          ? ok(undefined)
+          : parseDeskWindowBinding(value["expectedWindow"]);
+      if (!expectedWindow.ok) return expectedWindow;
       return ok(
-        t.value === undefined
-          ? { type, text: text.value }
-          : { type, target: t.value, text: text.value },
+        withOptional<ActionOf<"type">>(
+          { type, text: text.value },
+          { target: t.value, expectedWindow: expectedWindow.value },
+        ),
       );
     }
 
@@ -839,15 +853,28 @@ function knownList<T extends string>(value: unknown, known: readonly T[]): T[] {
   return out;
 }
 
+function optBoolField(fields: Fields, key: string): boolean | undefined {
+  return typeof fields[key] === "boolean" ? fields[key] : undefined;
+}
+
 export function parseDeskProviderCapabilities(
   value: unknown,
 ): DeskParseResult<DeskProviderCapabilities> {
   if (!isObject(value)) return bad("capabilities must be an object");
-  return ok({
-    actions: knownList(value["actions"], DESK_ACTION_TYPES),
-    targetKinds: knownList(value["targetKinds"], DESK_TARGET_KINDS),
-    selectorPlatforms: knownList(value["selectorPlatforms"], DESK_SELECTOR_PLATFORMS),
-  });
+  return ok(
+    withOptional<DeskProviderCapabilities>(
+      {
+        actions: knownList(value["actions"], DESK_ACTION_TYPES),
+        targetKinds: knownList(value["targetKinds"], DESK_TARGET_KINDS),
+        selectorPlatforms: knownList(value["selectorPlatforms"], DESK_SELECTOR_PLATFORMS),
+      },
+      {
+        nativeRecordInput: optBoolField(value, "nativeRecordInput"),
+        nativePickPoint: optBoolField(value, "nativePickPoint"),
+        recordingIndicator: optBoolField(value, "recordingIndicator"),
+      },
+    ),
+  );
 }
 
 /**
@@ -1080,6 +1107,31 @@ function timestamp(fields: Fields, key: string): DeskParseResult<string> {
   return Number.isNaN(Date.parse(at.value)) ? bad(`${key} must be an ISO timestamp`) : at;
 }
 
+function optTimestamp(fields: Fields, key: string): DeskParseResult<string | undefined> {
+  return fields[key] === undefined ? ok(undefined) : timestamp(fields, key);
+}
+
+function cleanStr(
+  fields: Fields,
+  key: string,
+  max: number = L3.nameChars,
+): DeskParseResult<string> {
+  const value = str(fields, key, max);
+  if (!value.ok) return value;
+  if (hasControlCharacter(value.value)) {
+    return bad(`${key} must not contain control characters`);
+  }
+  return value;
+}
+
+function optCleanStr(
+  fields: Fields,
+  key: string,
+  max: number = L3.nameChars,
+): DeskParseResult<string | undefined> {
+  return fields[key] === undefined ? ok(undefined) : cleanStr(fields, key, max);
+}
+
 const DURATION_MAX = L3.runTimeoutMaxMs * 2;
 
 function parseJobEvent(value: Fields): DeskParseResult<DeskJobEvent> {
@@ -1302,4 +1354,182 @@ export function parseDeskInputCommand(value: unknown): DeskParseResult<DeskInput
     out.push(e.value);
   }
   return ok({ ...parsed.value, events: out });
+}
+
+// ---------------------------------------------------------------------------
+// Desktop window binding, match window, native recording input, picker, and indicators
+// ---------------------------------------------------------------------------
+
+/** Parse a desktop window binding verified before typing sensitive input (P2-17c, contract §7.4). */
+export function parseDeskWindowBinding(
+  value: unknown,
+  label = "expectedWindow",
+): DeskParseResult<DeskWindowBinding> {
+  if (!isObject(value)) return bad(`${label} must be an object`);
+  const parsed = all({
+    app: appName(value, "app"),
+    processName: appName(value, "processName"),
+    windowTitle: optCleanStr(value, "windowTitle", L3.nameChars),
+  });
+  if (!parsed.ok) return bad(`${label}.${parsed.error}`);
+  const { app, processName, windowTitle } = parsed.value;
+  return ok(withOptional<DeskWindowBinding>({ app, processName }, { windowTitle }));
+}
+
+/** Parse optional window metadata attached to a `DeskMatch` (P2-17c / BOFF-19528). */
+export function parseDeskMatchWindow(
+  value: unknown,
+  label = "window",
+): DeskParseResult<DeskMatchWindow> {
+  if (!isObject(value)) return bad(`${label} must be an object`);
+  const parsed = all({
+    app: optCleanStr(value, "app", L3.nameChars),
+    title: optStr(value, "title", L3.nameChars),
+    processName: optCleanStr(value, "processName", L3.nameChars),
+    className: optCleanStr(value, "className", L3.selectorString),
+  });
+  if (!parsed.ok) return bad(`${label}.${parsed.error}`);
+  return ok(withOptional<DeskMatchWindow>({}, parsed.value));
+}
+
+/**
+ * Parse one native local user input event from a desktop provider's
+ * `onRecordInput` hook (BOFF-19528, contract §17).
+ */
+export function parseDeskProviderRecordInput(
+  value: unknown,
+): DeskParseResult<DeskProviderRecordInput> {
+  if (!isObject(value)) return bad("record input must be an object");
+  const at = optTimestamp(value, "at");
+  if (!at.ok) return at;
+  const max = L2.maxCoordinate;
+  const kind = value["kind"];
+  switch (kind) {
+    case "pointer": {
+      const p = all({
+        x: int(value, "x", 0, max),
+        y: int(value, "y", 0, max),
+        button: oneOf(value, "button", BUTTONS),
+      });
+      if (!p.ok) return p;
+      const rawCount = value["count"];
+      let count: 1 | 2 | undefined;
+      if (rawCount !== undefined) {
+        if (rawCount !== 1 && rawCount !== 2) return bad("count must be 1 or 2");
+        count = rawCount;
+      }
+      return ok(
+        withOptional<Extract<DeskProviderRecordInput, { kind: "pointer" }>>(
+          { kind, ...p.value },
+          { count, at: at.value },
+        ),
+      );
+    }
+    case "key": {
+      const keys = value["keys"];
+      if (
+        !Array.isArray(keys) ||
+        keys.length === 0 ||
+        keys.length > L3.recordKeysMax ||
+        !keys.every(
+          (k): k is string =>
+            typeof k === "string" &&
+            k.length > 0 &&
+            k.length <= L3.recordKeyChars &&
+            !hasControlCharacter(k),
+        )
+      ) {
+        return bad(
+          `keys must be 1 to ${L3.recordKeysMax} non-empty key names of at most ${L3.recordKeyChars} characters`,
+        );
+      }
+      return ok(
+        withOptional<Extract<DeskProviderRecordInput, { kind: "key" }>>(
+          { kind, keys: [...keys] },
+          { at: at.value },
+        ),
+      );
+    }
+    case "text": {
+      const p = all({
+        text: str(value, "text", L3.recordTextChars),
+        fieldSecret: optOneOf(value, "fieldSecret", DESK_FIELD_SECRET_VALUES),
+        secret: value["secret"] === undefined ? ok(undefined) : bool(value, "secret"),
+      });
+      if (!p.ok) return p;
+      const { text, fieldSecret, secret } = p.value;
+      if (
+        (fieldSecret === "secret" && secret === false) ||
+        (fieldSecret === "plain" && secret === true)
+      ) {
+        return bad("fieldSecret and secret conflict");
+      }
+      return ok(
+        withOptional<Extract<DeskProviderRecordInput, { kind: "text" }>>(
+          { kind, text },
+          { fieldSecret, secret, at: at.value },
+        ),
+      );
+    }
+    case "window": {
+      const p = all({
+        app: cleanStr(value, "app", L3.nameChars),
+        title: optStr(value, "title", L3.nameChars),
+        processName: optCleanStr(value, "processName", L3.nameChars),
+      });
+      if (!p.ok) return p;
+      const { app, title, processName } = p.value;
+      return ok(
+        withOptional<Extract<DeskProviderRecordInput, { kind: "window" }>>(
+          { kind, app },
+          { title, processName, at: at.value },
+        ),
+      );
+    }
+    default:
+      return bad(`unknown record input kind: ${String(kind)}`);
+  }
+}
+
+/** Parse the screen pixel coordinates returned by a provider's `pickPoint` hook (BOFF-19528). */
+export function parseDeskPickPointResult(value: unknown): DeskParseResult<DeskPickPointResult> {
+  if (!isObject(value)) return bad("pick result must be an object");
+  const max = L2.maxCoordinate;
+  const parsed = all({
+    x: int(value, "x", 0, max),
+    y: int(value, "y", 0, max),
+    button: optOneOf(value, "button", BUTTONS),
+  });
+  if (!parsed.ok) return parsed;
+  const { x, y, button } = parsed.value;
+  return ok(withOptional<DeskPickPointResult>({ x, y }, { button }));
+}
+
+/** Parse a `DeskRecordingState` passed to `showRecording` (BOFF-19528). */
+export function parseDeskRecordingState(value: unknown): DeskParseResult<DeskRecordingState> {
+  if (!isObject(value)) return bad("recording state must be an object");
+  const parsed = all({
+    recordingId: cleanStr(value, "recordingId", L3.idChars),
+    label: cleanStr(value, "label", L3.selectorString),
+    since: timestamp(value, "since"),
+    holderKind: oneOf(value, "holderKind", ["workflow", "steward"] as const),
+  });
+  return parsed.ok ? ok(parsed.value) : parsed;
+}
+
+/** Parse a `DeskIndicatorState` passed to `showIndicator` (BOFF-16567 / BOFF-19528). */
+export function parseDeskIndicatorState(value: unknown): DeskParseResult<DeskIndicatorState> {
+  if (!isObject(value)) return bad("indicator state must be an object");
+  const parsed = all({
+    stewardId: cleanStr(value, "stewardId", L3.idChars),
+    stewardName: cleanStr(value, "stewardName", L3.selectorString),
+    since: timestamp(value, "since"),
+    holderKind: optOneOf(value, "holderKind", ["workflow"] as const),
+    mode: optOneOf(value, "mode", DESK_INDICATOR_MODES),
+  });
+  if (!parsed.ok) return parsed;
+  const { stewardId, stewardName, since, holderKind, mode } = parsed.value;
+  return ok(
+    withOptional<DeskIndicatorState>({ stewardId, stewardName, since }, { holderKind, mode }),
+  );
 }

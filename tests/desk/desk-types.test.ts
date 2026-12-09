@@ -7,6 +7,8 @@ import {
   DESK_BRIDGE_COMMANDS,
   DESK_CONTRACT_VERSION,
   DESK_ERROR_CODES,
+  DESK_FIELD_SECRET_VALUES,
+  DESK_INDICATOR_MODES,
   DESK_TARGET_KINDS,
   DESK_V2_ACTION_TYPES,
   DESK_V2_ERROR_CODE_OF,
@@ -27,10 +29,15 @@ import {
   parseDeskBounds,
   parseDeskCancelRequest,
   parseDeskCapabilities,
+  parseDeskIndicatorState,
   parseDeskInputCommand,
   parseDeskInputEvent,
   parseDeskJobEventEnvelope,
+  parseDeskMatchWindow,
+  parseDeskPickPointResult,
   parseDeskProviderCapabilities,
+  parseDeskProviderRecordInput,
+  parseDeskRecordingState,
   parseDeskResumeRequest,
   parseDeskRunRequest,
   parseDeskSession,
@@ -38,6 +45,8 @@ import {
   parseDeskStreamStop,
   parseDeskSubject,
   parseDeskTarget,
+  parseDeskWindowBinding,
+  resolveDeskFieldSecret,
 } from "../../src/desk-types/index.js";
 import * as deskEntry from "../../src/desk/index.js";
 
@@ -169,6 +178,13 @@ describe("vocabulary", () => {
     expect(deskEntry.DESK_ACTION_TYPES).toBe(DESK_ACTION_TYPES);
     expect(deskEntry.DESK_ERROR_CODES).toBe(DESK_ERROR_CODES);
     expect(deskEntry.parseDeskAction).toBe(parseDeskAction);
+    expect(deskEntry.parseDeskProviderRecordInput).toBe(parseDeskProviderRecordInput);
+    expect(deskEntry.parseDeskPickPointResult).toBe(parseDeskPickPointResult);
+    expect(deskEntry.parseDeskRecordingState).toBe(parseDeskRecordingState);
+    expect(deskEntry.parseDeskIndicatorState).toBe(parseDeskIndicatorState);
+    expect(deskEntry.parseDeskWindowBinding).toBe(parseDeskWindowBinding);
+    expect(deskEntry.parseDeskMatchWindow).toBe(parseDeskMatchWindow);
+    expect(deskEntry.resolveDeskFieldSecret).toBe(resolveDeskFieldSecret);
   });
 });
 
@@ -1135,5 +1151,307 @@ describe("stream and input", () => {
     expect(err(parseDeskInputCommand({ ...cmd, events: [{ kind: "x" }] }))).toContain("events[0]");
     expect(err(parseDeskInputCommand({ ...cmd, fencingToken: "a" }))).toContain("decimal string");
     expect(err(parseDeskInputCommand(null))).toContain("request must be");
+  });
+});
+
+describe("BOFF-19528 native recording input, click picker, indicators, and window bindings", () => {
+  it("resolves DeskFieldSecret fail-closed", () => {
+    expect(DESK_FIELD_SECRET_VALUES).toEqual(["secret", "plain", "unknown"]);
+    expect(DESK_INDICATOR_MODES).toEqual(["control", "viewing", "recording"]);
+    expect(resolveDeskFieldSecret({ fieldSecret: "secret" })).toBe("secret");
+    expect(resolveDeskFieldSecret({ fieldSecret: "plain" })).toBe("plain");
+    expect(resolveDeskFieldSecret({ fieldSecret: "unknown" })).toBe("unknown");
+    expect(resolveDeskFieldSecret({ secret: true })).toBe("secret");
+    expect(resolveDeskFieldSecret({ secret: false })).toBe("plain");
+    expect(resolveDeskFieldSecret({})).toBe("unknown");
+    // Conflicting values fail closed to "secret".
+    expect(resolveDeskFieldSecret({ fieldSecret: "plain", secret: true })).toBe("secret");
+    expect(resolveDeskFieldSecret({ fieldSecret: "secret", secret: false })).toBe("secret");
+  });
+
+  it("parses every DeskProviderRecordInput variant and drops unknown keys", () => {
+    const at = "2026-12-09T12:00:00.000Z";
+    const good: Array<[unknown, unknown]> = [
+      [
+        { kind: "pointer", x: 10, y: 20, button: "left", extra: true },
+        { kind: "pointer", x: 10, y: 20, button: "left" },
+      ],
+      [
+        { kind: "pointer", x: 0, y: 32767, button: "right", count: 2, at },
+        { kind: "pointer", x: 0, y: 32767, button: "right", count: 2, at },
+      ],
+      [
+        { kind: "pointer", x: 5, y: 5, button: "middle", count: 1 },
+        { kind: "pointer", x: 5, y: 5, button: "middle", count: 1 },
+      ],
+      [
+        { kind: "key", keys: ["ctrl", "shift", "s"], at, junk: 1 },
+        { kind: "key", keys: ["ctrl", "shift", "s"], at },
+      ],
+      [
+        { kind: "text", text: "hello\nworld", fieldSecret: "plain", at },
+        { kind: "text", text: "hello\nworld", fieldSecret: "plain", at },
+      ],
+      [
+        { kind: "text", text: "pw", fieldSecret: "secret", secret: true },
+        { kind: "text", text: "pw", fieldSecret: "secret", secret: true },
+      ],
+      [
+        { kind: "text", text: "legacy", secret: false },
+        { kind: "text", text: "legacy", secret: false },
+      ],
+      [
+        { kind: "text", text: "unknown", fieldSecret: "unknown" },
+        { kind: "text", text: "unknown", fieldSecret: "unknown" },
+      ],
+      [
+        { kind: "window", app: "notepad.exe", extra: 1 },
+        { kind: "window", app: "notepad.exe" },
+      ],
+      [
+        {
+          kind: "window",
+          app: "com.apple.TextEdit",
+          title: "Doc.txt",
+          processName: "TextEdit",
+          at,
+        },
+        {
+          kind: "window",
+          app: "com.apple.TextEdit",
+          title: "Doc.txt",
+          processName: "TextEdit",
+          at,
+        },
+      ],
+    ];
+    for (const [input, expected] of good) {
+      expect<unknown>(ok(parseDeskProviderRecordInput(input))).toEqual(expected);
+    }
+  });
+
+  it("refuses malformed DeskProviderRecordInput events", () => {
+    const refusals: Array<[unknown, string]> = [
+      [null, "record input must be an object"],
+      [{ kind: "scroll" }, "unknown record input kind"],
+      [{ kind: "pointer", x: 1, y: 1, button: "left", at: "nope" }, "ISO timestamp"],
+      [{ kind: "pointer", x: -1, y: 0, button: "left" }, "x must be an integer"],
+      [{ kind: "pointer", x: 0, y: 1.5, button: "left" }, "y must be an integer"],
+      [{ kind: "pointer", x: 0, y: 0, button: "back" }, "button must be one of"],
+      [{ kind: "pointer", x: 0, y: 0, button: "left", count: 3 }, "count must be 1 or 2"],
+      [{ kind: "key", keys: [] }, "keys must be 1 to 8"],
+      [{ kind: "key", keys: Array(9).fill("a") }, "keys must be 1 to 8"],
+      [{ kind: "key", keys: ["x".repeat(33)] }, "keys must be 1 to 8"],
+      [{ kind: "key", keys: ["ctrl\n"] }, "keys must be 1 to 8"],
+      [{ kind: "text", text: "" }, "text must be a non-empty string"],
+      [{ kind: "text", text: "x".repeat(1001) }, "longer than 1000"],
+      [{ kind: "text", text: "a", fieldSecret: "sensitive" }, "fieldSecret must be one of"],
+      [{ kind: "text", text: "a", secret: "yes" }, "secret must be a boolean"],
+      [{ kind: "text", text: "a", fieldSecret: "secret", secret: false }, "conflict"],
+      [{ kind: "text", text: "a", fieldSecret: "plain", secret: true }, "conflict"],
+      [{ kind: "window", app: "" }, "app must be a non-empty string"],
+      [{ kind: "window", app: "bad\x00app" }, "control characters"],
+      [{ kind: "window", app: "ok", processName: "bad\nname" }, "control characters"],
+      [{ kind: "window", app: "ok", title: "" }, "title must be a non-empty string"],
+    ];
+    for (const [input, message] of refusals) {
+      expect(err(parseDeskProviderRecordInput(input))).toContain(message);
+    }
+  });
+
+  it("parses and refuses DeskPickPointResult", () => {
+    expect<unknown>(ok(parseDeskPickPointResult({ x: 100, y: 200, extra: 1 }))).toEqual({
+      x: 100,
+      y: 200,
+    });
+    expect<unknown>(ok(parseDeskPickPointResult({ x: 0, y: 32767, button: "right" }))).toEqual({
+      x: 0,
+      y: 32767,
+      button: "right",
+    });
+    expect(err(parseDeskPickPointResult(null))).toContain("pick result must be an object");
+    expect(err(parseDeskPickPointResult({ x: -1, y: 0 }))).toContain("x must be an integer");
+    expect(err(parseDeskPickPointResult({ x: 1, y: 2, button: "other" }))).toContain(
+      "button must be one of",
+    );
+  });
+
+  it("parses and refuses DeskRecordingState and DeskIndicatorState", () => {
+    const since = "2026-12-09T12:00:00.000Z";
+    expect<unknown>(
+      ok(
+        parseDeskRecordingState({
+          recordingId: "rec-1",
+          label: "FluidGrids recording — Stop",
+          since,
+          holderKind: "workflow",
+          extra: true,
+        }),
+      ),
+    ).toEqual({
+      recordingId: "rec-1",
+      label: "FluidGrids recording — Stop",
+      since,
+      holderKind: "workflow",
+    });
+    expect(err(parseDeskRecordingState(null))).toContain("recording state must be an object");
+    expect(
+      err(
+        parseDeskRecordingState({ recordingId: "r\n1", label: "x", since, holderKind: "steward" }),
+      ),
+    ).toContain("control characters");
+    expect(
+      err(parseDeskRecordingState({ recordingId: "r1", label: "x", since, holderKind: "person" })),
+    ).toContain("holderKind");
+
+    expect<unknown>(
+      ok(
+        parseDeskIndicatorState({
+          stewardId: "wf:1",
+          stewardName: "FluidGrids recording — Stop",
+          since,
+          holderKind: "workflow",
+          mode: "recording",
+          extra: 1,
+        }),
+      ),
+    ).toEqual({
+      stewardId: "wf:1",
+      stewardName: "FluidGrids recording — Stop",
+      since,
+      holderKind: "workflow",
+      mode: "recording",
+    });
+    expect<unknown>(
+      ok(parseDeskIndicatorState({ stewardId: "s1", stewardName: "Alice", since })),
+    ).toEqual({ stewardId: "s1", stewardName: "Alice", since });
+    expect(err(parseDeskIndicatorState(null))).toContain("indicator state must be an object");
+    expect(
+      err(parseDeskIndicatorState({ stewardId: "s1", stewardName: "Alice", since, mode: "other" })),
+    ).toContain("mode must be one of");
+  });
+
+  it("parses additive capability flags only when booleans", () => {
+    expect<unknown>(
+      ok(
+        parseDeskProviderCapabilities({
+          actions: ["find"],
+          targetKinds: ["point"],
+          selectorPlatforms: ["uia"],
+          nativeRecordInput: true,
+          nativePickPoint: true,
+          recordingIndicator: false,
+        }),
+      ),
+    ).toEqual({
+      actions: ["find"],
+      targetKinds: ["point"],
+      selectorPlatforms: ["uia"],
+      nativeRecordInput: true,
+      nativePickPoint: true,
+      recordingIndicator: false,
+    });
+    expect<unknown>(
+      ok(
+        parseDeskCapabilities({
+          deskContractVersion: 3,
+          actions: ["find"],
+          targetKinds: ["point"],
+          selectorPlatforms: ["ax"],
+          recorder: true,
+          nativeRecordInput: true,
+          nativePickPoint: "yes",
+          recordingIndicator: true,
+        }),
+      ),
+    ).toEqual({
+      deskContractVersion: 3,
+      actions: ["find"],
+      targetKinds: ["point"],
+      selectorPlatforms: ["ax"],
+      scriptVersions: [],
+      scriptSchemaHashes: [],
+      recorder: true,
+      stream: false,
+      allowShell: false,
+      sessions: false,
+      nativeRecordInput: true,
+      recordingIndicator: true,
+    });
+  });
+
+  it("parses DeskWindowBinding, DeskMatchWindow, and optional expectedWindow on type", () => {
+    expect<unknown>(
+      ok(
+        parseDeskWindowBinding({
+          app: "notepad.exe",
+          processName: "notepad",
+          windowTitle: "Untitled - Notepad",
+          extra: 1,
+        }),
+      ),
+    ).toEqual({
+      app: "notepad.exe",
+      processName: "notepad",
+      windowTitle: "Untitled - Notepad",
+    });
+    expect(err(parseDeskWindowBinding(null))).toContain("expectedWindow must be an object");
+    expect(
+      err(parseDeskWindowBinding({ app: "C:\\notepad.exe", processName: "notepad" })),
+    ).toContain("application name");
+    expect(
+      err(
+        parseDeskWindowBinding({
+          app: "notepad.exe",
+          processName: "notepad",
+          windowTitle: "bad\x00title",
+        }),
+      ),
+    ).toContain("control characters");
+
+    expect<unknown>(
+      ok(
+        parseDeskAction({
+          type: "type",
+          target: { by: "ref", ref: "e1" },
+          text: "hello",
+          expectedWindow: { app: "notepad.exe", processName: "notepad" },
+        }),
+      ),
+    ).toEqual({
+      type: "type",
+      target: { by: "ref", ref: "e1" },
+      text: "hello",
+      expectedWindow: { app: "notepad.exe", processName: "notepad" },
+    });
+    expect(
+      err(
+        parseDeskAction({
+          type: "type",
+          text: "hello",
+          expectedWindow: { app: "notepad.exe" },
+        }),
+      ),
+    ).toContain("expectedWindow.processName");
+
+    expect<unknown>(
+      ok(
+        parseDeskMatchWindow({
+          app: "notepad.exe",
+          title: "Untitled - Notepad",
+          processName: "notepad",
+          className: "Notepad",
+          extra: 1,
+        }),
+      ),
+    ).toEqual({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad",
+      className: "Notepad",
+    });
+    expect<unknown>(ok(parseDeskMatchWindow({}))).toEqual({});
+    expect(err(parseDeskMatchWindow(null))).toContain("window must be an object");
+    expect(err(parseDeskMatchWindow({ className: "bad\nclass" }))).toContain("control characters");
   });
 });

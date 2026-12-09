@@ -14,13 +14,17 @@ import {
 } from "../../src/desk/index.js";
 import {
   type DeskContractSubject,
+  type DeskRecordContractSubject,
   createMemoryDeskBackend,
   defaultMemoryDeskFixtures,
   deskContractCases,
+  deskRecordContractCases,
   deskVocabularyDifferences,
   guardContractSubject,
   isDeskTreeSnapshot,
+  memoryRecordContractSubject,
   runDeskContractSuite,
+  runDeskRecordContractSuite,
 } from "../../src/desk/testing.js";
 
 let folder: string;
@@ -418,5 +422,216 @@ describe("in-memory backend", () => {
     expect((await memory.act({ type: "write_file", path: "x", content: "y" }, ctx)).ok).toBe(true);
     expect(memory.files.size).toBe(0);
     expect((await memory.act({ type: "read_file", path: "x", maxBytes: 1 }, ctx)).ok).toBe(false);
+  });
+
+  it("propagates DeskMatch.window and enforces optional type expectedWindow", async () => {
+    const fixtures = defaultMemoryDeskFixtures();
+    fixtures.nodes[1] = {
+      ...fixtures.nodes[1]!,
+      window: {
+        app: "notepad.exe",
+        title: "Untitled - Notepad",
+        processName: "notepad",
+        className: "Notepad",
+      },
+    };
+    const { g } = guard(createMemoryDeskBackend({ fixtures }));
+    const found = await act(g, { type: "find", target: { by: "ref", ref: "n2" } });
+    expect(found.matches?.[0]?.window).toEqual({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad",
+      className: "Notepad",
+    });
+
+    const okType = await act(g, {
+      type: "type",
+      target: { by: "ref", ref: "n2" },
+      text: "ok",
+      expectedWindow: {
+        app: "notepad.exe",
+        processName: "notepad",
+        windowTitle: "Untitled - Notepad",
+      },
+    });
+    expect(okType.ok).toBe(true);
+
+    const wrongApp = await act(g, {
+      type: "type",
+      target: { by: "ref", ref: "n2" },
+      text: "no",
+      expectedWindow: { app: "calc.exe", processName: "calc" },
+    });
+    expect(wrongApp.error?.code).toBe("ORIGIN_MISMATCH");
+
+    const wrongTitle = await act(g, {
+      type: "type",
+      target: { by: "ref", ref: "n2" },
+      text: "no",
+      expectedWindow: {
+        app: "notepad.exe",
+        processName: "notepad",
+        windowTitle: "Other Window",
+      },
+    });
+    expect(wrongTitle.error?.code).toBe("ORIGIN_MISMATCH");
+  });
+
+  it("supports native pickPoint abort, invalid timeout, and superseding picks", async () => {
+    const memory = createMemoryDeskBackend();
+    expect(await memory.pickPoint!({ timeoutMs: 0 })).toBeNull();
+    expect(await memory.pickPoint!({ timeoutMs: Number.NaN })).toBeNull();
+
+    const ac = new AbortController();
+    const abortedMidFlight = memory.pickPoint!({ timeoutMs: 5_000, signal: ac.signal });
+    ac.abort();
+    expect(await abortedMidFlight).toBeNull();
+
+    const first = memory.pickPoint!({ timeoutMs: 5_000 });
+    const second = memory.pickPoint!({ timeoutMs: 5_000 });
+    expect(await first).toBeNull();
+    memory.resolvePick({ x: 42, y: 84, button: "left" });
+    expect(await second).toEqual({ x: 42, y: 84, button: "left" });
+
+    const unsub = memory.onRecordInput!(() => {});
+    expect(memory.recordListenerCount).toBe(1);
+    unsub();
+    expect(memory.recordListenerCount).toBe(0);
+  });
+});
+
+describe("shared record/pick/indicator contract suite: memory backend", () => {
+  runDeskRecordContractSuite(
+    () => memoryRecordContractSubject(),
+    (name, fn) => it(name, fn),
+  );
+});
+
+describe("shared record/pick/indicator contract suite: provider omitting optional hooks", () => {
+  runDeskRecordContractSuite(
+    () => {
+      const memory = createMemoryDeskBackend({ actions: DESK_V2_ACTION_TYPES });
+      const minimal: DeskBackend = {
+        kind: "minimal",
+        actions: memory.actions,
+        act: memory.act.bind(memory),
+      };
+      return { backend: minimal };
+    },
+    (name, fn) => it(name, fn),
+  );
+});
+
+describe("the record/pick/indicator suite catches broken providers", () => {
+  const byName = (prefix: string) => {
+    const found = deskRecordContractCases.find((c) => c.name.startsWith(prefix));
+    if (!found) throw new Error(`no case ${prefix}`);
+    return found;
+  };
+
+  it("catches unsubscribed leak and invalid record input", async () => {
+    const listeners: Array<
+      (
+        e: Parameters<NonNullable<DeskBackend["onRecordInput"]>>[0] extends (e: infer E) => void
+          ? E
+          : never,
+      ) => void
+    > = [];
+    const leaky: DeskRecordContractSubject = {
+      backend: {
+        kind: "leaky",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        onRecordInput: (cb) => {
+          listeners.push(cb);
+          return () => {};
+        },
+      },
+      emitLocalInput: (ev) => {
+        for (const l of listeners) l(ev);
+      },
+    };
+    await expect(byName("onRecordInput").run(leaky)).rejects.toThrow("after unsubscribe");
+  });
+
+  it("catches invalid pickPoint and inconsistent capability flags", async () => {
+    const badPick: DeskRecordContractSubject = {
+      backend: {
+        kind: "bad-pick",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        pickPoint: async () => ({ x: 1, y: 1 }),
+      },
+    };
+    await expect(byName("pickPoint").run(badPick)).rejects.toThrow("aborted");
+
+    const badCaps: DeskRecordContractSubject = {
+      backend: {
+        kind: "bad-caps",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        capabilities: () => ({
+          actions: [...DESK_V2_ACTION_TYPES],
+          targetKinds: ["point"],
+          selectorPlatforms: [],
+          nativeRecordInput: true,
+        }),
+      },
+    };
+    await expect(byName("capabilities flags").run(badCaps)).rejects.toThrow("onRecordInput");
+
+    const badPickCap: DeskRecordContractSubject = {
+      backend: {
+        kind: "bad-pick-cap",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        capabilities: () => ({
+          actions: [...DESK_V2_ACTION_TYPES],
+          targetKinds: ["point"],
+          selectorPlatforms: [],
+          nativePickPoint: true,
+        }),
+      },
+    };
+    await expect(byName("capabilities flags").run(badPickCap)).rejects.toThrow("pickPoint");
+
+    const badIndCap: DeskRecordContractSubject = {
+      backend: {
+        kind: "bad-ind-cap",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        capabilities: () => ({
+          actions: [...DESK_V2_ACTION_TYPES],
+          targetKinds: ["point"],
+          selectorPlatforms: [],
+          recordingIndicator: true,
+        }),
+      },
+    };
+    await expect(byName("capabilities flags").run(badIndCap)).rejects.toThrow("showRecording");
+  });
+
+  it("catches broken showRecording and showIndicator implementations", async () => {
+    const brokenRecording: DeskRecordContractSubject = {
+      backend: {
+        kind: "broken-rec",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        showRecording: () => {},
+      },
+      currentRecordingIndicator: () => null,
+    };
+    await expect(byName("showRecording").run(brokenRecording)).rejects.toThrow("active recording");
+
+    const brokenIndicator: DeskRecordContractSubject = {
+      backend: {
+        kind: "broken-ind",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        showIndicator: () => {},
+      },
+      currentIndicator: () => null,
+    };
+    await expect(byName("showIndicator").run(brokenIndicator)).rejects.toThrow("recording mode");
   });
 });

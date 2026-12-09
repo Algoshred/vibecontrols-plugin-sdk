@@ -12,13 +12,18 @@ import type {
   DeskActionType,
   DeskBounds,
   DeskGetValue,
+  DeskIndicatorState,
   DeskMatch,
+  DeskPickPointResult,
   DeskProviderCapabilities,
+  DeskProviderRecordInput,
+  DeskRecordingState,
   DeskSelectorTarget,
   DeskTarget,
   DeskTreeNode,
   DeskTreeSnapshot,
   DeskWindow,
+  DeskWindowBinding,
 } from "../desk-types/types.js";
 import {
   DESK_ACTION_TYPES,
@@ -26,7 +31,7 @@ import {
   type DeskActResult,
   type DeskErrorCode,
 } from "../desk-types/vocabulary.js";
-import type { DeskBackend, DeskBackendResult } from "./index.js";
+import type { DeskBackend, DeskBackendResult, DeskPickPointOptions } from "./index.js";
 
 /** A tree node of the fixture, with the application its window belongs to. */
 export interface MemoryDeskNode extends DeskTreeNode {
@@ -152,6 +157,16 @@ export interface MemoryDeskBackend extends DeskBackend {
   readonly fixtures: MemoryDeskFixtures;
   /** Written files by confined path. */
   readonly files: Map<string, string>;
+  /** Number of active `onRecordInput` subscribers. */
+  readonly recordListenerCount: number;
+  /** Most recent indicator state set via `showIndicator`, or null. */
+  readonly indicatorState: DeskIndicatorState | null;
+  /** Most recent recording indicator state set via `showRecording`, or null. */
+  readonly recordingState: DeskRecordingState | null;
+  /** Emit a simulated local input event to all active `onRecordInput` subscribers. */
+  emitRecordInput(event: DeskProviderRecordInput): void;
+  /** Resolve the pending `pickPoint` call with a point (or `null` for cancel). */
+  resolvePick(result: DeskPickPointResult | null): void;
 }
 
 export interface MemoryDeskOptions {
@@ -192,6 +207,7 @@ function toMatch(n: MemoryDeskNode): DeskMatch {
   if (n.automationId !== undefined) match.automationId = n.automationId;
   if (n.className !== undefined) match.className = n.className;
   if (n.value !== undefined && !n.secret) match.value = n.value;
+  if (n.window !== undefined) match.window = { ...n.window };
   return match;
 }
 
@@ -218,7 +234,20 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       "text",
     ],
     selectorPlatforms: options.capabilities?.selectorPlatforms ?? ["uia", "ax", "atspi", "css"],
+    ...(options.capabilities?.nativeRecordInput !== undefined
+      ? { nativeRecordInput: options.capabilities.nativeRecordInput }
+      : {}),
+    ...(options.capabilities?.nativePickPoint !== undefined
+      ? { nativePickPoint: options.capabilities.nativePickPoint }
+      : {}),
+    ...(options.capabilities?.recordingIndicator !== undefined
+      ? { recordingIndicator: options.capabilities.recordingIndicator }
+      : {}),
   };
+  const recordListeners = new Set<(event: DeskProviderRecordInput) => void>();
+  let currentIndicator: DeskIndicatorState | null = null;
+  let currentRecording: DeskRecordingState | null = null;
+  let pendingPick: ((result: DeskPickPointResult | null) => void) | null = null;
 
   const childrenOf = (refs: Set<string> | null, apps: Set<string>) =>
     nodes.filter((n) =>
@@ -404,6 +433,17 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     return windows.filter((w) => w.app === app && (title === undefined || w.title === title));
   }
 
+  function matchesExpectedWindow(binding: DeskWindowBinding): boolean {
+    const focused = windows.find((w) => w.focused && w.state !== "minimized");
+    if (!focused) return false;
+    if (focused.app.toLowerCase() !== binding.app.toLowerCase()) return false;
+    if ((focused.processName ?? "").toLowerCase() !== binding.processName.toLowerCase()) {
+      return false;
+    }
+    if (binding.windowTitle !== undefined && focused.title !== binding.windowTitle) return false;
+    return true;
+  }
+
   function run(action: DeskAction, confined: { path?: string; cwd?: string }): DeskBackendResult {
     switch (action.type) {
       case "screenshot":
@@ -414,6 +454,12 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       case "scroll":
         return withOne(action.target, () => shot());
       case "type":
+        if (action.expectedWindow && !matchesExpectedWindow(action.expectedWindow)) {
+          return failure(
+            "ORIGIN_MISMATCH",
+            `the focused window does not match ${action.expectedWindow.app}`,
+          );
+        }
         return withOne(action.target, (n) => {
           if (n && !n.secret) n.value = `${n.value ?? ""}${action.text}`;
           return shot();
@@ -540,14 +586,87 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     calls,
     fixtures,
     files,
+    get recordListenerCount() {
+      return recordListeners.size;
+    },
+    get indicatorState() {
+      return currentIndicator;
+    },
+    get recordingState() {
+      return currentRecording;
+    },
     capabilities: () => ({
       actions: [...capabilities.actions],
       targetKinds: [...capabilities.targetKinds],
       selectorPlatforms: [...capabilities.selectorPlatforms],
+      ...(capabilities.nativeRecordInput !== undefined
+        ? { nativeRecordInput: capabilities.nativeRecordInput }
+        : {}),
+      ...(capabilities.nativePickPoint !== undefined
+        ? { nativePickPoint: capabilities.nativePickPoint }
+        : {}),
+      ...(capabilities.recordingIndicator !== undefined
+        ? { recordingIndicator: capabilities.recordingIndicator }
+        : {}),
     }),
     async act(action, { paths }) {
       calls.push(redact(action));
       return run(action, paths);
+    },
+    onRecordInput(listener) {
+      recordListeners.add(listener);
+      return () => {
+        recordListeners.delete(listener);
+      };
+    },
+    emitRecordInput(event) {
+      for (const listener of [...recordListeners]) {
+        listener(event);
+      }
+    },
+    pickPoint(pickOptions: DeskPickPointOptions) {
+      if (
+        pickOptions.signal?.aborted ||
+        !Number.isFinite(pickOptions.timeoutMs) ||
+        pickOptions.timeoutMs <= 0
+      ) {
+        return Promise.resolve(null);
+      }
+      if (pendingPick) {
+        const previous = pendingPick;
+        pendingPick = null;
+        previous(null);
+      }
+      return new Promise<DeskPickPointResult | null>((resolve) => {
+        let settled = false;
+        const finish = (result: DeskPickPointResult | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (pickOptions.signal) {
+            pickOptions.signal.removeEventListener("abort", onAbort);
+          }
+          if (pendingPick === finish) pendingPick = null;
+          resolve(result);
+        };
+        const onAbort = () => finish(null);
+        const timer = setTimeout(() => finish(null), pickOptions.timeoutMs);
+        if (pickOptions.signal) {
+          pickOptions.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        pendingPick = finish;
+      });
+    },
+    resolvePick(result) {
+      const resolve = pendingPick;
+      pendingPick = null;
+      resolve?.(result);
+    },
+    showIndicator(state) {
+      currentIndicator = state ? { ...state } : null;
+    },
+    showRecording(state) {
+      currentRecording = state ? { ...state } : null;
     },
   };
 }

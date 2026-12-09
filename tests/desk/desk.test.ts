@@ -253,6 +253,34 @@ describe("createDeskGuard", () => {
     const r = await guard.act(req({ type: "read_file", path: "a", maxBytes: 1 }));
     expect(r.error?.code).toBe("DESK_OFFLINE");
   });
+
+  it("forwards optional expectedWindow in DeskActContext only when provided on type", async () => {
+    const seen: Array<{ expectedWindow?: unknown }> = [];
+    const guard = createDeskGuard(
+      {
+        ...fake.backend,
+        async act(_action, ctx) {
+          seen.push({
+            ...(ctx.expectedWindow !== undefined ? { expectedWindow: ctx.expectedWindow } : {}),
+          });
+          return { ok: true };
+        },
+      },
+      { workspaceFolder: folder },
+    );
+    await guard.act(req({ type: "type", text: "plain" }));
+    await guard.act(
+      req({
+        type: "type",
+        text: "bound",
+        expectedWindow: { app: "notepad.exe", processName: "notepad", windowTitle: "Doc" },
+      }),
+    );
+    expect(seen).toEqual([
+      {},
+      { expectedWindow: { app: "notepad.exe", processName: "notepad", windowTitle: "Doc" } },
+    ]);
+  });
 });
 
 describe("confineToFolder", () => {

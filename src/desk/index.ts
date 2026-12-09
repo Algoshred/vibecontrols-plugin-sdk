@@ -39,8 +39,12 @@ import type {
   DeskAction,
   DeskActionType,
   DeskCapabilities,
+  DeskIndicatorState,
   DeskJobError,
+  DeskPickPointResult,
   DeskProviderCapabilities,
+  DeskProviderRecordInput,
+  DeskRecordingState,
   DeskRunAck,
   DeskRunRequest,
   DeskRunStatus,
@@ -48,6 +52,9 @@ import type {
   DeskSubject,
   DeskTarget,
   DeskTargetKind,
+  DeskUserInput,
+  DeskViewingState,
+  DeskWindowBinding,
 } from "../desk-types/types.js";
 import {
   type DeskActError,
@@ -71,6 +78,23 @@ export interface ConfinedPaths {
   cwd?: string;
 }
 
+/** Context passed to {@link DeskBackend.act} by the guard or meta manager. */
+export interface DeskActContext {
+  deskId: string;
+  signal: AbortSignal;
+  paths: ConfinedPaths;
+  /** Optional desktop window binding verified immediately before typing (P2-17c, contract §7.4). */
+  expectedWindow?: DeskWindowBinding;
+}
+
+/** Options for {@link DeskBackend.pickPoint} native click interception (BOFF-19528). */
+export interface DeskPickPointOptions {
+  /** Maximum milliseconds to wait for the person's click before resolving to `null`. */
+  timeoutMs: number;
+  /** Optional abort signal to cancel the pick early (kill switch, cancel, stop). */
+  signal?: AbortSignal;
+}
+
 /** One desk implementation: the browser, x11, macOS or Windows provider. */
 export interface DeskBackend {
   /** e.g. "browser", "x11", "macos", "windows". */
@@ -88,11 +112,48 @@ export interface DeskBackend {
    * shell actions receive the confined paths in `paths`; use those, never the
    * raw `action.path` / `action.cwd`.
    */
-  act(
-    action: DeskAction,
-    context: { deskId: string; signal: AbortSignal; paths: ConfinedPaths },
-  ): Promise<DeskBackendResult>;
+  act(action: DeskAction, context: DeskActContext): Promise<DeskBackendResult>;
+  /**
+   * Optional own-machine hook (BOFF-16567): show or hide the "in control"
+   * indicator (`mode` defaults to `"control"`).
+   */
+  showIndicator?(state: DeskIndicatorState | null): void;
+  /**
+   * Optional own-machine hook (S-16552a): show or hide the "being viewed"
+   * live-view indicator, independent of `showIndicator`.
+   */
+  showViewing?(state: DeskViewingState | null): void;
+  /**
+   * Optional own-machine hook (BOFF-19528): show or hide the "being recorded"
+   * indicator (e.g. "FluidGrids recording — Stop"), independent of
+   * `showIndicator` and `showViewing`.
+   */
+  showRecording?(state: DeskRecordingState | null): void;
+  /**
+   * Optional own-machine hook (S-16567): subscribe to coarse local user mouse
+   * or keyboard input (never injected/synthetic input). Returns an unsubscribe
+   * function.
+   */
+  onUserInput?(listener: (input: DeskUserInput) => void): () => void;
+  /**
+   * Optional recorder hook (BOFF-19528): subscribe to detailed local user
+   * input (pointer clicks, keys/shortcuts, typed text with OS password-field
+   * classification, and foreground window changes), filtering out injected or
+   * synthetic events (`LLMHF_INJECTED`, XTEST, CGEventSource). Returns an
+   * unsubscribe function.
+   */
+  onRecordInput?(listener: (event: DeskProviderRecordInput) => void): () => void;
+  /**
+   * Optional native click picker hook (BOFF-19528): intercept and swallow the
+   * person's next mouse click so it does not trigger the target application,
+   * returning the screen pixel coordinates (and optional button) or `null` if
+   * cancelled or timed out.
+   */
+  pickPoint?(options: DeskPickPointOptions): Promise<DeskPickPointResult | null>;
 }
+
+/** Alias for {@link DeskBackend} used by provider and meta-plugin code. */
+export type DeskProvider = DeskBackend;
 
 export interface DeskActRequest {
   deskId: string;
@@ -469,11 +530,15 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       }
     });
     try {
-      const call = backend.act(request.action, {
+      const actContext: DeskActContext = {
         deskId: request.deskId,
         signal: controller.signal,
         paths,
-      });
+      };
+      if (request.action.type === "type" && request.action.expectedWindow !== undefined) {
+        actContext.expectedWindow = request.action.expectedWindow;
+      }
+      const call = backend.act(request.action, actContext);
       if (parent) {
         parent.inFlight += 1;
         const ended = () => parent.callEnded();
