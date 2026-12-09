@@ -475,12 +475,23 @@ describe("in-memory backend", () => {
       },
     });
     expect(wrongTitle.error?.code).toBe("ORIGIN_MISMATCH");
+
+    // Minimized / unfocused window fails closed too.
+    await act(g, { type: "window_state", app: "notepad.exe", state: "minimized" });
+    const minimized = await act(g, {
+      type: "type",
+      target: { by: "ref", ref: "n2" },
+      text: "no",
+      expectedWindow: { app: "notepad.exe", processName: "notepad" },
+    });
+    expect(minimized.error?.code).toBe("ORIGIN_MISMATCH");
   });
 
   it("supports native pickPoint abort, invalid timeout, and superseding picks", async () => {
     const memory = createMemoryDeskBackend();
     expect(await memory.pickPoint!({ timeoutMs: 0 })).toBeNull();
     expect(await memory.pickPoint!({ timeoutMs: Number.NaN })).toBeNull();
+    expect(await memory.pickPoint!({ timeoutMs: 120_000 })).toBeNull();
 
     const ac = new AbortController();
     const abortedMidFlight = memory.pickPoint!({ timeoutMs: 5_000, signal: ac.signal });
@@ -600,6 +611,8 @@ describe("the record/pick/indicator suite catches broken providers", () => {
         kind: "bad-ind-cap",
         actions: DESK_V2_ACTION_TYPES,
         act: async () => ({ ok: true }),
+        // Control-only showIndicator does not satisfy recordingIndicator: true.
+        showIndicator: () => {},
         capabilities: () => ({
           actions: [...DESK_V2_ACTION_TYPES],
           targetKinds: ["point"],
@@ -609,9 +622,39 @@ describe("the record/pick/indicator suite catches broken providers", () => {
       },
     };
     await expect(byName("capabilities flags").run(badIndCap)).rejects.toThrow("showRecording");
+
+    const recordWithoutIndicator: DeskRecordContractSubject = {
+      backend: {
+        kind: "rec-no-ind",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        onRecordInput: () => () => {},
+        capabilities: () => ({
+          actions: [...DESK_V2_ACTION_TYPES],
+          targetKinds: ["point"],
+          selectorPlatforms: [],
+          nativeRecordInput: true,
+        }),
+      },
+    };
+    await expect(byName("capabilities flags").run(recordWithoutIndicator)).rejects.toThrow(
+      "recordingIndicator: true and showRecording()",
+    );
   });
 
   it("catches broken showRecording and showIndicator implementations", async () => {
+    const unobservableRecording: DeskRecordContractSubject = {
+      backend: {
+        kind: "unobservable-rec",
+        actions: DESK_V2_ACTION_TYPES,
+        act: async () => ({ ok: true }),
+        showRecording: () => {},
+      },
+    };
+    await expect(byName("showRecording").run(unobservableRecording)).rejects.toThrow(
+      "currentRecordingIndicator",
+    );
+
     const brokenRecording: DeskRecordContractSubject = {
       backend: {
         kind: "broken-rec",
@@ -623,15 +666,22 @@ describe("the record/pick/indicator suite catches broken providers", () => {
     };
     await expect(byName("showRecording").run(brokenRecording)).rejects.toThrow("active recording");
 
-    const brokenIndicator: DeskRecordContractSubject = {
+    const controlOnlyIndicator: DeskRecordContractSubject = {
       backend: {
-        kind: "broken-ind",
+        kind: "control-only-ind",
         actions: DESK_V2_ACTION_TYPES,
         act: async () => ({ ok: true }),
         showIndicator: () => {},
       },
-      currentIndicator: () => null,
+      currentIndicator: () => ({
+        stewardId: "workflow:invoices",
+        stewardName: "FluidGrids recording — Stop",
+        since: "2026-12-09T00:00:00.000Z",
+        holderKind: "workflow",
+      }),
     };
-    await expect(byName("showIndicator").run(brokenIndicator)).rejects.toThrow("recording mode");
+    await expect(byName("showIndicator").run(controlOnlyIndicator)).rejects.toThrow(
+      "recording mode",
+    );
   });
 });

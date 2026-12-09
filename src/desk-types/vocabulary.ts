@@ -97,18 +97,21 @@ export const DESK_INDICATOR_MODES = [
 ] as const satisfies readonly DeskIndicatorMode[];
 
 /**
- * Resolve password-field classification fail-closed (DR10): any `"secret"` or
- * legacy `secret: true` wins, even if both fields are present; absent fields
- * default to `"unknown"`.
+ * Resolve password-field classification fail-closed (DR10): reads only own data
+ * properties (never inherited prototype properties); any `"secret"` or legacy
+ * `secret: true` wins even if both fields are present; absent or unrecognized
+ * values default to `"unknown"`.
  */
 export function resolveDeskFieldSecret(input: {
   fieldSecret?: DeskFieldSecret;
   secret?: boolean;
 }): DeskFieldSecret {
-  if (input.fieldSecret === "secret" || input.secret === true) return "secret";
-  if (input.fieldSecret === "plain") return "plain";
-  if (input.fieldSecret === "unknown") return "unknown";
-  if (input.secret === false) return "plain";
+  const fieldSecret = Object.hasOwn(input, "fieldSecret") ? input.fieldSecret : undefined;
+  const secret = Object.hasOwn(input, "secret") ? input.secret : undefined;
+  if (fieldSecret === "secret" || secret === true) return "secret";
+  if (fieldSecret === "plain") return "plain";
+  if (fieldSecret === "unknown") return "unknown";
+  if (secret === false) return "plain";
   return "unknown";
 }
 

@@ -243,6 +243,7 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
     ...(options.capabilities?.recordingIndicator !== undefined
       ? { recordingIndicator: options.capabilities.recordingIndicator }
       : {}),
+    enforcesExpectedWindow: options.capabilities?.enforcesExpectedWindow ?? true,
   };
   const recordListeners = new Set<(event: DeskProviderRecordInput) => void>();
   let currentIndicator: DeskIndicatorState | null = null;
@@ -608,6 +609,9 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       ...(capabilities.recordingIndicator !== undefined
         ? { recordingIndicator: capabilities.recordingIndicator }
         : {}),
+      ...(capabilities.enforcesExpectedWindow !== undefined
+        ? { enforcesExpectedWindow: capabilities.enforcesExpectedWindow }
+        : {}),
     }),
     async act(action, { paths }) {
       calls.push(redact(action));
@@ -628,7 +632,8 @@ export function createMemoryDeskBackend(options: MemoryDeskOptions = {}): Memory
       if (
         pickOptions.signal?.aborted ||
         !Number.isFinite(pickOptions.timeoutMs) ||
-        pickOptions.timeoutMs <= 0
+        pickOptions.timeoutMs <= 0 ||
+        pickOptions.timeoutMs > DESK_V3_LIMITS.pickTimeoutMaxMs
       ) {
         return Promise.resolve(null);
       }

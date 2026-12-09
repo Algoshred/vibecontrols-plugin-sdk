@@ -1167,6 +1167,12 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     // Conflicting values fail closed to "secret".
     expect(resolveDeskFieldSecret({ fieldSecret: "plain", secret: true })).toBe("secret");
     expect(resolveDeskFieldSecret({ fieldSecret: "secret", secret: false })).toBe("secret");
+    // Inherited prototype properties are ignored (fail closed to "unknown").
+    const inheritedPlain = Object.create({ fieldSecret: "plain", secret: false }) as {
+      fieldSecret?: "plain";
+      secret?: boolean;
+    };
+    expect(resolveDeskFieldSecret(inheritedPlain)).toBe("unknown");
   });
 
   it("parses every DeskProviderRecordInput variant and drops unknown keys", () => {
@@ -1175,6 +1181,10 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       [
         { kind: "pointer", x: 10, y: 20, button: "left", extra: true },
         { kind: "pointer", x: 10, y: 20, button: "left" },
+      ],
+      [
+        { kind: "pointer", x: -1920, y: -1080, button: "left" },
+        { kind: "pointer", x: -1920, y: -1080, button: "left" },
       ],
       [
         { kind: "pointer", x: 0, y: 32767, button: "right", count: 2, at },
@@ -1228,14 +1238,25 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     for (const [input, expected] of good) {
       expect<unknown>(ok(parseDeskProviderRecordInput(input))).toEqual(expected);
     }
+    // Inherited prototype properties must never be copied into parsed output.
+    const inheritedText = Object.assign(
+      Object.create({ fieldSecret: "plain", secret: false }) as Record<string, unknown>,
+      { kind: "text", text: "abc" },
+    );
+    expect<unknown>(ok(parseDeskProviderRecordInput(inheritedText))).toEqual({
+      kind: "text",
+      text: "abc",
+    });
   });
 
   it("refuses malformed DeskProviderRecordInput events", () => {
     const refusals: Array<[unknown, string]> = [
       [null, "record input must be an object"],
       [{ kind: "scroll" }, "unknown record input kind"],
-      [{ kind: "pointer", x: 1, y: 1, button: "left", at: "nope" }, "ISO timestamp"],
-      [{ kind: "pointer", x: -1, y: 0, button: "left" }, "x must be an integer"],
+      [{ kind: "pointer", x: 1, y: 1, button: "left", at: "nope" }, "ISO-8601 timestamp"],
+      [{ kind: "pointer", x: 1, y: 1, button: "left", at: "Dec 9, 2026" }, "ISO-8601 timestamp"],
+      [{ kind: "pointer", x: -32768, y: 0, button: "left" }, "x must be an integer"],
+      [{ kind: "pointer", x: 32768, y: 0, button: "left" }, "x must be an integer"],
       [{ kind: "pointer", x: 0, y: 1.5, button: "left" }, "y must be an integer"],
       [{ kind: "pointer", x: 0, y: 0, button: "back" }, "button must be one of"],
       [{ kind: "pointer", x: 0, y: 0, button: "left", count: 3 }, "count must be 1 or 2"],
@@ -1250,8 +1271,10 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       [{ kind: "text", text: "a", fieldSecret: "secret", secret: false }, "conflict"],
       [{ kind: "text", text: "a", fieldSecret: "plain", secret: true }, "conflict"],
       [{ kind: "window", app: "" }, "app must be a non-empty string"],
-      [{ kind: "window", app: "bad\x00app" }, "control characters"],
-      [{ kind: "window", app: "ok", processName: "bad\nname" }, "control characters"],
+      [{ kind: "window", app: "bad\x00app" }, "control or bidi"],
+      [{ kind: "window", app: "ok", processName: "bad\nname" }, "control or bidi"],
+      [{ kind: "window", app: "ok", title: "bad\u202etitle" }, "control or bidi"],
+      [{ kind: "window", app: "ok", title: "bad\u0085title" }, "control or bidi"],
       [{ kind: "window", app: "ok", title: "" }, "title must be a non-empty string"],
     ];
     for (const [input, message] of refusals) {
@@ -1264,13 +1287,19 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       x: 100,
       y: 200,
     });
+    expect<unknown>(ok(parseDeskPickPointResult({ x: -1920, y: -120, button: "left" }))).toEqual({
+      x: -1920,
+      y: -120,
+      button: "left",
+    });
     expect<unknown>(ok(parseDeskPickPointResult({ x: 0, y: 32767, button: "right" }))).toEqual({
       x: 0,
       y: 32767,
       button: "right",
     });
     expect(err(parseDeskPickPointResult(null))).toContain("pick result must be an object");
-    expect(err(parseDeskPickPointResult({ x: -1, y: 0 }))).toContain("x must be an integer");
+    expect(err(parseDeskPickPointResult({ x: -32768, y: 0 }))).toContain("x must be an integer");
+    expect(err(parseDeskPickPointResult({ x: 32768, y: 0 }))).toContain("x must be an integer");
     expect(err(parseDeskPickPointResult({ x: 1, y: 2, button: "other" }))).toContain(
       "button must be one of",
     );
@@ -1299,7 +1328,27 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       err(
         parseDeskRecordingState({ recordingId: "r\n1", label: "x", since, holderKind: "steward" }),
       ),
-    ).toContain("control characters");
+    ).toContain("control or bidi");
+    expect(
+      err(
+        parseDeskRecordingState({
+          recordingId: "r1",
+          label: "spoof\u202elabel",
+          since,
+          holderKind: "workflow",
+        }),
+      ),
+    ).toContain("control or bidi");
+    expect(
+      err(
+        parseDeskRecordingState({
+          recordingId: "r1",
+          label: "x",
+          since: "2026-12-09",
+          holderKind: "workflow",
+        }),
+      ),
+    ).toContain("ISO-8601");
     expect(
       err(parseDeskRecordingState({ recordingId: "r1", label: "x", since, holderKind: "person" })),
     ).toContain("holderKind");
@@ -1341,6 +1390,7 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
           nativeRecordInput: true,
           nativePickPoint: true,
           recordingIndicator: false,
+          enforcesExpectedWindow: true,
         }),
       ),
     ).toEqual({
@@ -1350,6 +1400,7 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       nativeRecordInput: true,
       nativePickPoint: true,
       recordingIndicator: false,
+      enforcesExpectedWindow: true,
     });
     expect<unknown>(
       ok(
@@ -1407,7 +1458,15 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
           windowTitle: "bad\x00title",
         }),
       ),
-    ).toContain("control characters");
+    ).toContain("control or bidi");
+    expect(
+      err(
+        parseDeskWindowBinding({
+          app: "bad\u202eapp",
+          processName: "notepad",
+        }),
+      ),
+    ).toContain("control or bidi");
 
     expect<unknown>(
       ok(
@@ -1434,6 +1493,29 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
       ),
     ).toContain("expectedWindow.processName");
 
+    // v2 / unversioned parseDeskActRequest preserves extra-key stripping for expectedWindow,
+    // while deskContractVersion: 3 validates expectedWindow strictly.
+    const actEnvBase = {
+      deskId: "d1",
+      fencingToken: "1",
+      idempotencyKey: "k1",
+      timeoutMs: 1000,
+      action: { type: "type", text: "hi", expectedWindow: "legacy-extra" },
+    };
+    expect<unknown>(ok(parseDeskActRequest(actEnvBase)).action).toEqual({
+      type: "type",
+      text: "hi",
+    });
+    expect<unknown>(
+      ok(parseDeskActRequest({ ...actEnvBase, deskContractVersion: 2 })).action,
+    ).toEqual({
+      type: "type",
+      text: "hi",
+    });
+    expect(err(parseDeskActRequest({ ...actEnvBase, deskContractVersion: 3 }))).toContain(
+      "expectedWindow must be an object",
+    );
+
     expect<unknown>(
       ok(
         parseDeskMatchWindow({
@@ -1452,6 +1534,7 @@ describe("BOFF-19528 native recording input, click picker, indicators, and windo
     });
     expect<unknown>(ok(parseDeskMatchWindow({}))).toEqual({});
     expect(err(parseDeskMatchWindow(null))).toContain("window must be an object");
-    expect(err(parseDeskMatchWindow({ className: "bad\nclass" }))).toContain("control characters");
+    expect(err(parseDeskMatchWindow({ className: "bad\nclass" }))).toContain("control or bidi");
+    expect(err(parseDeskMatchWindow({ title: "bad\x07title" }))).toContain("control or bidi");
   });
 });

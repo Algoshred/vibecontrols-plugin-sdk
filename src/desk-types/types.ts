@@ -266,6 +266,12 @@ export interface DeskCapabilities {
   nativePickPoint?: boolean;
   /** Optional: provider implements the on-screen "being recorded" indicator (BOFF-19528). */
   recordingIndicator?: boolean;
+  /**
+   * Optional: provider verifies `expectedWindow` immediately before injecting
+   * text for `type` actions (P2-17c). The guard refuses a bound `type` action
+   * fail-closed with `UNSUPPORTED_ON_DESK` unless this is `true`.
+   */
+  enforcesExpectedWindow?: boolean;
 }
 
 /** What one provider reports; the meta plugin adds the meta-level fields. */
@@ -277,6 +283,7 @@ export type DeskProviderCapabilities = Pick<
   | "nativeRecordInput"
   | "nativePickPoint"
   | "recordingIndicator"
+  | "enforcesExpectedWindow"
 >;
 
 // ---------------------------------------------------------------------------
@@ -526,13 +533,17 @@ export interface DeskRecordEvent {
 // Native recording input, click picker, and on-screen indicators (BOFF-19528)
 // ---------------------------------------------------------------------------
 
-/** A point on the screen in screen pixels. */
+/**
+ * A point on the virtual desktop in signed screen pixels (`-32_767..32_767`,
+ * matching `DeskBounds` so monitors positioned left of or above the primary
+ * display are representable).
+ */
 export interface DeskPoint {
   x: number;
   y: number;
 }
 
-/** Result of native click-interception picking (`pickPoint`). */
+/** Result of native click-interception picking (`pickPoint`), in signed virtual-desktop pixels. */
 export interface DeskPickPointResult extends DeskPoint {
   button?: DeskPointerButton;
 }
@@ -558,7 +569,9 @@ export type DeskFieldSecret = "secret" | "plain" | "unknown";
 export type DeskProviderRecordInput =
   | {
       kind: "pointer";
+      /** Signed virtual-desktop pixel coordinate (`-32_767..32_767`), supporting multi-monitor layouts. */
       x: number;
+      /** Signed virtual-desktop pixel coordinate (`-32_767..32_767`), supporting multi-monitor layouts. */
       y: number;
       button: DeskPointerButton;
       /** Present with value 2 for a double click (1 or omitted for a single click). */

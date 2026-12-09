@@ -61,6 +61,10 @@ type Fields = Record<string, unknown>;
 const isObject = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Read only an own property so prototype-chain inheritance can never supply values. */
+const own = (fields: Fields, key: string): unknown =>
+  Object.hasOwn(fields, key) ? fields[key] : undefined;
+
 const ok = <T>(value: T): DeskParseResult<T> => ({ ok: true, value });
 const bad = <T>(error: string): DeskParseResult<T> => ({ ok: false, error });
 
@@ -77,7 +81,7 @@ function str(
   key: string,
   max: number = L2.maxShortString,
 ): DeskParseResult<string> {
-  const value = fields[key];
+  const value = own(fields, key);
   if (typeof value !== "string" || value.length === 0) {
     return bad(`${key} must be a non-empty string`);
   }
@@ -90,11 +94,11 @@ function optStr(
   key: string,
   max: number = L2.maxShortString,
 ): DeskParseResult<string | undefined> {
-  return fields[key] === undefined ? ok(undefined) : str(fields, key, max);
+  return own(fields, key) === undefined ? ok(undefined) : str(fields, key, max);
 }
 
 function int(fields: Fields, key: string, min: number, max: number): DeskParseResult<number> {
-  const value = fields[key];
+  const value = own(fields, key);
   if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
     return bad(`${key} must be an integer from ${min} to ${max}`);
   }
@@ -107,11 +111,11 @@ function optInt(
   min: number,
   max: number,
 ): DeskParseResult<number | undefined> {
-  return fields[key] === undefined ? ok(undefined) : int(fields, key, min, max);
+  return own(fields, key) === undefined ? ok(undefined) : int(fields, key, min, max);
 }
 
 function num(fields: Fields, key: string, min: number, max: number): DeskParseResult<number> {
-  const value = fields[key];
+  const value = own(fields, key);
   if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
     return bad(`${key} must be a number from ${min} to ${max}`);
   }
@@ -128,7 +132,7 @@ function oneOf<T extends string>(
   key: string,
   allowed: readonly T[],
 ): DeskParseResult<T> {
-  const value = fields[key];
+  const value = own(fields, key);
   if (!isOneOf(allowed, value)) {
     return bad(`${key} must be one of ${allowed.join(", ")}`);
   }
@@ -140,11 +144,11 @@ function optOneOf<T extends string>(
   key: string,
   allowed: readonly T[],
 ): DeskParseResult<T | undefined> {
-  return fields[key] === undefined ? ok(undefined) : oneOf(fields, key, allowed);
+  return own(fields, key) === undefined ? ok(undefined) : oneOf(fields, key, allowed);
 }
 
 function bool(fields: Fields, key: string): DeskParseResult<boolean> {
-  const value = fields[key];
+  const value = own(fields, key);
   return typeof value === "boolean" ? ok(value) : bad(`${key} must be a boolean`);
 }
 
@@ -455,7 +459,11 @@ function optTarget(fields: Fields): DeskParseResult<DeskTarget | undefined> {
 
 type ActionOf<T extends DeskAction["type"]> = Extract<DeskAction, { type: T }>;
 
-function parseV2Action(type: DeskV2Action["type"], value: Fields): DeskParseResult<DeskAction> {
+function parseV2Action(
+  type: DeskV2Action["type"],
+  value: Fields,
+  { allowExpectedWindow = true }: { allowExpectedWindow?: boolean } = {},
+): DeskParseResult<DeskAction> {
   switch (type) {
     case "screenshot":
       return ok({ type });
@@ -467,12 +475,12 @@ function parseV2Action(type: DeskV2Action["type"], value: Fields): DeskParseResu
       const t = target(value);
       if (!t.ok) return t;
       const action: ActionOf<"click"> = { type, target: t.value };
-      const button = value["button"];
+      const button = own(value, "button");
       if (button !== undefined) {
         if (button !== "left" && button !== "right") return bad('button must be "left" or "right"');
         action.button = button;
       }
-      const count = value["count"];
+      const count = own(value, "count");
       if (count !== undefined) {
         if (count !== 1 && count !== 2) return bad("count must be 1 or 2");
         action.count = count;
@@ -485,10 +493,9 @@ function parseV2Action(type: DeskV2Action["type"], value: Fields): DeskParseResu
       if (!text.ok) return text;
       const t = optTarget(value);
       if (!t.ok) return t;
+      const rawExpectedWindow = allowExpectedWindow ? own(value, "expectedWindow") : undefined;
       const expectedWindow =
-        value["expectedWindow"] === undefined
-          ? ok(undefined)
-          : parseDeskWindowBinding(value["expectedWindow"]);
+        rawExpectedWindow === undefined ? ok(undefined) : parseDeskWindowBinding(rawExpectedWindow);
       if (!expectedWindow.ok) return expectedWindow;
       return ok(
         withOptional<ActionOf<"type">>(
@@ -649,6 +656,29 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 
+/**
+ * True when `value` contains ASCII/C1 control characters or Unicode bidi
+ * override/isolate formatting characters that could spoof on-screen labels or
+ * window metadata.
+ */
+function hasUnsafeDisplayChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x061c ||
+      code === 0x200e ||
+      code === 0x200f ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** An application registered on the machine: a name or id, never a path or a command line. */
 function appName(fields: Fields, key: string): DeskParseResult<string> {
   const app = str(fields, key, L3.nameChars);
@@ -799,13 +829,20 @@ function parseV3Action(value: Fields): DeskParseResult<DeskAction> | null {
   }
 }
 
+function parseDeskActionInternal(
+  value: unknown,
+  { allowExpectedWindow = true }: { allowExpectedWindow?: boolean } = {},
+): DeskParseResult<DeskAction> {
+  if (!isObject(value)) return bad("action must be an object");
+  const type = own(value, "type");
+  if (!isDeskActionType(type)) return bad(`unknown action type: ${String(type)}`);
+  if (isDeskV2ActionType(type)) return parseV2Action(type, value, { allowExpectedWindow });
+  return parseV3Action(value) ?? bad(`unknown action type: ${String(type)}`);
+}
+
 /** Parse one action of the v3 vocabulary (the 12 version 2 actions parse exactly as before). */
 export function parseDeskAction(value: unknown): DeskParseResult<DeskAction> {
-  if (!isObject(value)) return bad("action must be an object");
-  const type = value["type"];
-  if (!isDeskActionType(type)) return bad(`unknown action type: ${String(type)}`);
-  if (isDeskV2ActionType(type)) return parseV2Action(type, value);
-  return parseV3Action(value) ?? bad(`unknown action type: ${String(type)}`);
+  return parseDeskActionInternal(value, { allowExpectedWindow: true });
 }
 
 /** The `desk.act` envelope. `fencingToken` stays a decimal string. */
@@ -820,7 +857,7 @@ export interface DeskActRequestWire {
 
 export function parseDeskActRequest(value: unknown): DeskParseResult<DeskActRequestWire> {
   if (!isObject(value)) return bad("request must be an object");
-  const rawVersion = value["deskContractVersion"];
+  const rawVersion = own(value, "deskContractVersion");
   let version: 2 | 3 | undefined;
   if (rawVersion === 2 || rawVersion === DESK_CONTRACT_VERSION) version = rawVersion;
   else if (rawVersion !== undefined) return bad("deskContractVersion must be 2 or 3");
@@ -829,7 +866,11 @@ export function parseDeskActRequest(value: unknown): DeskParseResult<DeskActRequ
     fencingToken: token(value, "fencingToken"),
     idempotencyKey: str(value, "idempotencyKey", L3.idChars),
     timeoutMs: int(value, "timeoutMs", 1, L2.maxTimeoutMs),
-    action: parseDeskAction(value["action"]),
+    // Preserve v2/unversioned extra-key stripping for `type.expectedWindow`;
+    // validate it strictly only when the caller explicitly opts into contract v3.
+    action: parseDeskActionInternal(own(value, "action"), {
+      allowExpectedWindow: version === DESK_CONTRACT_VERSION,
+    }),
   });
   if (!parsed.ok) return parsed;
   return ok(
@@ -854,7 +895,8 @@ function knownList<T extends string>(value: unknown, known: readonly T[]): T[] {
 }
 
 function optBoolField(fields: Fields, key: string): boolean | undefined {
-  return typeof fields[key] === "boolean" ? fields[key] : undefined;
+  const value = own(fields, key);
+  return typeof value === "boolean" ? value : undefined;
 }
 
 export function parseDeskProviderCapabilities(
@@ -864,14 +906,15 @@ export function parseDeskProviderCapabilities(
   return ok(
     withOptional<DeskProviderCapabilities>(
       {
-        actions: knownList(value["actions"], DESK_ACTION_TYPES),
-        targetKinds: knownList(value["targetKinds"], DESK_TARGET_KINDS),
-        selectorPlatforms: knownList(value["selectorPlatforms"], DESK_SELECTOR_PLATFORMS),
+        actions: knownList(own(value, "actions"), DESK_ACTION_TYPES),
+        targetKinds: knownList(own(value, "targetKinds"), DESK_TARGET_KINDS),
+        selectorPlatforms: knownList(own(value, "selectorPlatforms"), DESK_SELECTOR_PLATFORMS),
       },
       {
         nativeRecordInput: optBoolField(value, "nativeRecordInput"),
         nativePickPoint: optBoolField(value, "nativePickPoint"),
         recordingIndicator: optBoolField(value, "recordingIndicator"),
+        enforcesExpectedWindow: optBoolField(value, "enforcesExpectedWindow"),
       },
     ),
   );
@@ -1107,8 +1150,20 @@ function timestamp(fields: Fields, key: string): DeskParseResult<string> {
   return Number.isNaN(Date.parse(at.value)) ? bad(`${key} must be an ISO timestamp`) : at;
 }
 
-function optTimestamp(fields: Fields, key: string): DeskParseResult<string | undefined> {
-  return fields[key] === undefined ? ok(undefined) : timestamp(fields, key);
+const STRICT_ISO_TIMESTAMP =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function strictIsoTimestamp(fields: Fields, key: string): DeskParseResult<string> {
+  const at = str(fields, key, 64);
+  if (!at.ok) return at;
+  if (!STRICT_ISO_TIMESTAMP.test(at.value) || Number.isNaN(Date.parse(at.value))) {
+    return bad(`${key} must be an ISO-8601 timestamp`);
+  }
+  return at;
+}
+
+function optStrictIsoTimestamp(fields: Fields, key: string): DeskParseResult<string | undefined> {
+  return own(fields, key) === undefined ? ok(undefined) : strictIsoTimestamp(fields, key);
 }
 
 function cleanStr(
@@ -1118,8 +1173,8 @@ function cleanStr(
 ): DeskParseResult<string> {
   const value = str(fields, key, max);
   if (!value.ok) return value;
-  if (hasControlCharacter(value.value)) {
-    return bad(`${key} must not contain control characters`);
+  if (hasUnsafeDisplayChar(value.value)) {
+    return bad(`${key} must not contain control or bidi formatting characters`);
   }
   return value;
 }
@@ -1129,7 +1184,7 @@ function optCleanStr(
   key: string,
   max: number = L3.nameChars,
 ): DeskParseResult<string | undefined> {
-  return fields[key] === undefined ? ok(undefined) : cleanStr(fields, key, max);
+  return own(fields, key) === undefined ? ok(undefined) : cleanStr(fields, key, max);
 }
 
 const DURATION_MAX = L3.runTimeoutMaxMs * 2;
@@ -1372,6 +1427,9 @@ export function parseDeskWindowBinding(
     windowTitle: optCleanStr(value, "windowTitle", L3.nameChars),
   });
   if (!parsed.ok) return bad(`${label}.${parsed.error}`);
+  if (hasUnsafeDisplayChar(parsed.value.app) || hasUnsafeDisplayChar(parsed.value.processName)) {
+    return bad(`${label} must not contain control or bidi formatting characters`);
+  }
   const { app, processName, windowTitle } = parsed.value;
   return ok(withOptional<DeskWindowBinding>({ app, processName }, { windowTitle }));
 }
@@ -1384,7 +1442,7 @@ export function parseDeskMatchWindow(
   if (!isObject(value)) return bad(`${label} must be an object`);
   const parsed = all({
     app: optCleanStr(value, "app", L3.nameChars),
-    title: optStr(value, "title", L3.nameChars),
+    title: optCleanStr(value, "title", L3.nameChars),
     processName: optCleanStr(value, "processName", L3.nameChars),
     className: optCleanStr(value, "className", L3.selectorString),
   });
@@ -1400,19 +1458,19 @@ export function parseDeskProviderRecordInput(
   value: unknown,
 ): DeskParseResult<DeskProviderRecordInput> {
   if (!isObject(value)) return bad("record input must be an object");
-  const at = optTimestamp(value, "at");
+  const at = optStrictIsoTimestamp(value, "at");
   if (!at.ok) return at;
   const max = L2.maxCoordinate;
-  const kind = value["kind"];
+  const kind = own(value, "kind");
   switch (kind) {
     case "pointer": {
       const p = all({
-        x: int(value, "x", 0, max),
-        y: int(value, "y", 0, max),
+        x: int(value, "x", -max, max),
+        y: int(value, "y", -max, max),
         button: oneOf(value, "button", BUTTONS),
       });
       if (!p.ok) return p;
-      const rawCount = value["count"];
+      const rawCount = own(value, "count");
       let count: 1 | 2 | undefined;
       if (rawCount !== undefined) {
         if (rawCount !== 1 && rawCount !== 2) return bad("count must be 1 or 2");
@@ -1426,7 +1484,7 @@ export function parseDeskProviderRecordInput(
       );
     }
     case "key": {
-      const keys = value["keys"];
+      const keys = own(value, "keys");
       if (
         !Array.isArray(keys) ||
         keys.length === 0 ||
@@ -1436,7 +1494,7 @@ export function parseDeskProviderRecordInput(
             typeof k === "string" &&
             k.length > 0 &&
             k.length <= L3.recordKeyChars &&
-            !hasControlCharacter(k),
+            !hasUnsafeDisplayChar(k),
         )
       ) {
         return bad(
@@ -1454,7 +1512,7 @@ export function parseDeskProviderRecordInput(
       const p = all({
         text: str(value, "text", L3.recordTextChars),
         fieldSecret: optOneOf(value, "fieldSecret", DESK_FIELD_SECRET_VALUES),
-        secret: value["secret"] === undefined ? ok(undefined) : bool(value, "secret"),
+        secret: own(value, "secret") === undefined ? ok(undefined) : bool(value, "secret"),
       });
       if (!p.ok) return p;
       const { text, fieldSecret, secret } = p.value;
@@ -1474,7 +1532,7 @@ export function parseDeskProviderRecordInput(
     case "window": {
       const p = all({
         app: cleanStr(value, "app", L3.nameChars),
-        title: optStr(value, "title", L3.nameChars),
+        title: optCleanStr(value, "title", L3.nameChars),
         processName: optCleanStr(value, "processName", L3.nameChars),
       });
       if (!p.ok) return p;
@@ -1491,13 +1549,16 @@ export function parseDeskProviderRecordInput(
   }
 }
 
-/** Parse the screen pixel coordinates returned by a provider's `pickPoint` hook (BOFF-19528). */
+/**
+ * Parse the signed virtual-desktop pixel coordinates returned by a provider's
+ * `pickPoint` hook (BOFF-19528).
+ */
 export function parseDeskPickPointResult(value: unknown): DeskParseResult<DeskPickPointResult> {
   if (!isObject(value)) return bad("pick result must be an object");
   const max = L2.maxCoordinate;
   const parsed = all({
-    x: int(value, "x", 0, max),
-    y: int(value, "y", 0, max),
+    x: int(value, "x", -max, max),
+    y: int(value, "y", -max, max),
     button: optOneOf(value, "button", BUTTONS),
   });
   if (!parsed.ok) return parsed;
@@ -1511,7 +1572,7 @@ export function parseDeskRecordingState(value: unknown): DeskParseResult<DeskRec
   const parsed = all({
     recordingId: cleanStr(value, "recordingId", L3.idChars),
     label: cleanStr(value, "label", L3.selectorString),
-    since: timestamp(value, "since"),
+    since: strictIsoTimestamp(value, "since"),
     holderKind: oneOf(value, "holderKind", ["workflow", "steward"] as const),
   });
   return parsed.ok ? ok(parsed.value) : parsed;
@@ -1523,7 +1584,7 @@ export function parseDeskIndicatorState(value: unknown): DeskParseResult<DeskInd
   const parsed = all({
     stewardId: cleanStr(value, "stewardId", L3.idChars),
     stewardName: cleanStr(value, "stewardName", L3.selectorString),
-    since: timestamp(value, "since"),
+    since: strictIsoTimestamp(value, "since"),
     holderKind: optOneOf(value, "holderKind", ["workflow"] as const),
     mode: optOneOf(value, "mode", DESK_INDICATOR_MODES),
   });

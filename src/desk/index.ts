@@ -89,7 +89,12 @@ export interface DeskActContext {
 
 /** Options for {@link DeskBackend.pickPoint} native click interception (BOFF-19528). */
 export interface DeskPickPointOptions {
-  /** Maximum milliseconds to wait for the person's click before resolving to `null`. */
+  /**
+   * Maximum milliseconds to wait for the person's click before resolving to
+   * `null`. Wire `desk.pick` clamps this to `DESK_V3_LIMITS.pickTimeoutMinMs..pickTimeoutMaxMs`
+   * (1,000..119,000 ms); provider hooks accept positive finite durations up to
+   * `pickTimeoutMaxMs` (so tests may use short timeouts).
+   */
   timeoutMs: number;
   /** Optional abort signal to cancel the pick early (kill switch, cancel, stop). */
   signal?: AbortSignal;
@@ -461,12 +466,19 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       return fail("UNSUPPORTED_ON_DESK", `this ${backend.kind} desk cannot ${action.type}`);
     }
     const targets = targetsOf(action);
-    if (targets.length === 0 && !hasSnapshotOptions(action)) return null;
+    const needsWindowBinding = action.type === "type" && action.expectedWindow !== undefined;
+    if (targets.length === 0 && !hasSnapshotOptions(action) && !needsWindowBinding) return null;
     let caps: DeskProviderCapabilities | undefined;
     try {
       caps = backend.capabilities?.();
     } catch {
       return fail("DESK_OFFLINE", `the ${backend.kind} desk did not report its capabilities`);
+    }
+    if (needsWindowBinding && caps?.enforcesExpectedWindow !== true) {
+      return fail(
+        "UNSUPPORTED_ON_DESK",
+        `this ${backend.kind} desk cannot enforce expectedWindow on type`,
+      );
     }
     if (!caps && hasSnapshotOptions(action)) {
       return fail("UNSUPPORTED_ON_DESK", `this ${backend.kind} desk has no snapshot options`);

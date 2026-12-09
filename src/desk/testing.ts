@@ -407,7 +407,7 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
       const sampleEvents: DeskProviderRecordInput[] = [
         {
           kind: "pointer",
-          x: 120,
+          x: -120,
           y: 240,
           button: "left",
           count: 2,
@@ -428,26 +428,29 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
           at: "2026-12-09T00:00:03.000Z",
         },
       ];
-      for (const ev of sampleEvents) await s.emitLocalInput(ev);
-      check(
-        received.length === sampleEvents.length,
-        `expected ${sampleEvents.length} record input events, got ${received.length}`,
-      );
-      for (const ev of received) {
-        const parsed = parseDeskProviderRecordInput(ev);
+      try {
+        for (const ev of sampleEvents) await s.emitLocalInput(ev);
         check(
-          parsed.ok,
-          `emitted record input failed validation: ${parsed.ok ? "" : parsed.error}`,
+          received.length === sampleEvents.length,
+          `expected ${sampleEvents.length} record input events, got ${received.length}`,
         );
+        for (const ev of received) {
+          const parsed = parseDeskProviderRecordInput(ev);
+          check(
+            parsed.ok,
+            `emitted record input failed validation: ${parsed.ok ? "" : parsed.error}`,
+          );
+        }
+        const textEv = received.find((ev) => ev.kind === "text");
+        check(
+          textEv !== undefined && resolveDeskFieldSecret(textEv) === "secret",
+          "text event must preserve authoritative password-field classification",
+        );
+      } finally {
+        unsubscribe();
+        // Unsubscribing twice must be a safe no-op.
+        unsubscribe();
       }
-      const textEv = received.find((ev) => ev.kind === "text");
-      check(
-        textEv !== undefined && resolveDeskFieldSecret(textEv) === "secret",
-        "text event must preserve authoritative password-field classification",
-      );
-      unsubscribe();
-      // Unsubscribing twice must be a safe no-op.
-      unsubscribe();
       await s.emitLocalInput({ kind: "key", keys: ["Enter"] });
       check(
         received.length === sampleEvents.length,
@@ -487,27 +490,33 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
     name: "showRecording displays and clears the recording indicator without throwing",
     async run(s) {
       if (!s.backend.showRecording) return;
+      check(
+        typeof s.currentRecordingIndicator === "function",
+        "providers implementing showRecording must expose currentRecordingIndicator() to certify observable recording-indicator state",
+      );
       const state: DeskRecordingState = {
         recordingId: "rec-contract-1",
         label: "FluidGrids recording — Stop",
         since: "2026-12-09T00:00:00.000Z",
         holderKind: "workflow",
       };
-      s.backend.showRecording(state);
-      if (s.currentRecordingIndicator) {
+      try {
+        s.backend.showRecording(state);
         const current = s.currentRecordingIndicator();
         check(
-          current !== null && current.recordingId === state.recordingId,
+          current !== null &&
+            current.recordingId === state.recordingId &&
+            current.label === state.label &&
+            current.holderKind === state.holderKind,
           "showRecording must expose the active recording state",
         );
+      } finally {
+        s.backend.showRecording(null);
       }
-      s.backend.showRecording(null);
-      if (s.currentRecordingIndicator) {
-        check(
-          s.currentRecordingIndicator() === null,
-          "showRecording(null) must clear the recording state",
-        );
-      }
+      check(
+        s.currentRecordingIndicator() === null,
+        "showRecording(null) must clear the recording state",
+      );
     },
   },
   {
@@ -521,15 +530,18 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
         holderKind: "workflow",
         mode: "recording",
       };
-      s.backend.showIndicator(state);
-      if (s.currentIndicator) {
-        const current = s.currentIndicator();
-        check(
-          current !== null && current.mode === "recording",
-          "showIndicator must accept recording mode",
-        );
+      try {
+        s.backend.showIndicator(state);
+        if (s.currentIndicator) {
+          const current = s.currentIndicator();
+          check(
+            current !== null && current.mode === "recording",
+            "showIndicator must preserve recording mode rather than dropping it",
+          );
+        }
+      } finally {
+        s.backend.showIndicator(null);
       }
-      s.backend.showIndicator(null);
       if (s.currentIndicator) {
         check(s.currentIndicator() === null, "showIndicator(null) must clear the indicator state");
       }
@@ -547,6 +559,10 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
           typeof s.backend.onRecordInput === "function",
           "nativeRecordInput: true requires onRecordInput()",
         );
+        check(
+          caps.recordingIndicator === true && typeof s.backend.showRecording === "function",
+          "nativeRecordInput: true requires recordingIndicator: true and showRecording()",
+        );
       }
       if (caps.nativePickPoint === true) {
         check(
@@ -556,9 +572,8 @@ export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
       }
       if (caps.recordingIndicator === true) {
         check(
-          typeof s.backend.showRecording === "function" ||
-            typeof s.backend.showIndicator === "function",
-          "recordingIndicator: true requires showRecording() or showIndicator()",
+          typeof s.backend.showRecording === "function",
+          "recordingIndicator: true requires showRecording()",
         );
       }
     },
