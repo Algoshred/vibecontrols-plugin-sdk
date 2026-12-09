@@ -253,6 +253,102 @@ describe("createDeskGuard", () => {
     const r = await guard.act(req({ type: "read_file", path: "a", maxBytes: 1 }));
     expect(r.error?.code).toBe("DESK_OFFLINE");
   });
+
+  it("fails closed on bound type when backend lacks enforcesExpectedWindow, and forwards when supported", async () => {
+    // Legacy backend without capabilities().enforcesExpectedWindow must refuse bound type before act().
+    const legacyCalls: DeskAction[] = [];
+    const legacyGuard = createDeskGuard(
+      {
+        ...fake.backend,
+        async act(action) {
+          legacyCalls.push(action);
+          return { ok: true };
+        },
+      },
+      { workspaceFolder: folder },
+    );
+    const refusedV3 = await legacyGuard.act(
+      req(
+        {
+          type: "type",
+          text: "secret",
+          expectedWindow: { app: "notepad.exe", processName: "notepad" },
+        },
+        { deskContractVersion: 3 },
+      ),
+    );
+    expect(refusedV3.ok).toBe(false);
+    expect(refusedV3.error?.code).toBe("UNSUPPORTED_ON_DESK");
+    expect(legacyCalls).toHaveLength(0);
+    // Unbound type still succeeds on legacy backends.
+    expect((await legacyGuard.act(req({ type: "type", text: "plain" }))).ok).toBe(true);
+    expect(legacyCalls).toHaveLength(1);
+
+    // Inherited enforcesExpectedWindow: true on prototype must NOT authorize bound type.
+    const inheritedCaps = Object.assign(
+      Object.create({ enforcesExpectedWindow: true }) as Record<string, unknown>,
+      {
+        actions: [...DESK_ACTION_TYPES],
+        targetKinds: ["ref", "point", "window"],
+        selectorPlatforms: [],
+      },
+    ) as unknown as ReturnType<NonNullable<DeskBackend["capabilities"]>>;
+    const inheritedGuard = createDeskGuard(
+      {
+        ...fake.backend,
+        capabilities: () => inheritedCaps,
+      },
+      { workspaceFolder: folder },
+    );
+    const refusedInherited = await inheritedGuard.act(
+      req(
+        {
+          type: "type",
+          text: "secret",
+          expectedWindow: { app: "notepad.exe", processName: "notepad" },
+        },
+        { deskContractVersion: 3 },
+      ),
+    );
+    expect(refusedInherited.ok).toBe(false);
+    expect(refusedInherited.error?.code).toBe("UNSUPPORTED_ON_DESK");
+
+    // Capable backend declaring enforcesExpectedWindow: true receives expectedWindow in DeskActContext.
+    const seen: Array<{ expectedWindow?: unknown }> = [];
+    const capableGuard = createDeskGuard(
+      {
+        ...fake.backend,
+        capabilities: () => ({
+          actions: [...DESK_ACTION_TYPES],
+          targetKinds: ["ref", "point", "window"],
+          selectorPlatforms: [],
+          enforcesExpectedWindow: true,
+        }),
+        async act(_action, ctx) {
+          seen.push({
+            ...(ctx.expectedWindow !== undefined ? { expectedWindow: ctx.expectedWindow } : {}),
+          });
+          return { ok: true };
+        },
+      },
+      { workspaceFolder: folder },
+    );
+    await capableGuard.act(req({ type: "type", text: "plain" }));
+    await capableGuard.act(
+      req(
+        {
+          type: "type",
+          text: "bound",
+          expectedWindow: { app: "notepad.exe", processName: "notepad", windowTitle: "Doc" },
+        },
+        { deskContractVersion: 3 },
+      ),
+    );
+    expect(seen).toEqual([
+      {},
+      { expectedWindow: { app: "notepad.exe", processName: "notepad", windowTitle: "Doc" } },
+    ]);
+  });
 });
 
 describe("confineToFolder", () => {

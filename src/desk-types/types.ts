@@ -161,8 +161,27 @@ export type DeskV3Action =
   /** Draws an outline on the machine's screen. Never acts. */
   | { type: "highlight"; target: DeskTarget; durationMs?: number };
 
+/** Desktop window binding verified immediately before typing sensitive input (P2-17c, contract section 7.4). */
+export interface DeskWindowBinding {
+  app: string;
+  processName: string;
+  windowTitle?: string;
+}
+
+/** `type` action with optional v3 desktop window binding (P2-17c). */
+export type DeskTypeAction = {
+  type: "type";
+  target?: DeskTarget;
+  text: string;
+  /** Optional desktop window binding verified before typing; mismatch fails closed without typing. */
+  expectedWindow?: DeskWindowBinding;
+};
+
 export type DeskAction =
-  Exclude<DeskBaseAction<DeskTarget>, { type: "snapshot" }> | DeskSnapshotAction | DeskV3Action;
+  | Exclude<DeskBaseAction<DeskTarget>, { type: "snapshot" | "type" }>
+  | DeskSnapshotAction
+  | DeskTypeAction
+  | DeskV3Action;
 
 export type DeskActionType = DeskAction["type"];
 export type DeskV2ActionType = DeskV2Action["type"];
@@ -171,6 +190,14 @@ export type DeskV3ActionType = DeskV3Action["type"];
 // ---------------------------------------------------------------------------
 // Results (section 5.1)
 // ---------------------------------------------------------------------------
+
+/** Window metadata identifying the window that owns a matched element (P2-17c / BOFF-19528). */
+export interface DeskMatchWindow {
+  app?: string;
+  title?: string;
+  processName?: string;
+  className?: string;
+}
 
 export interface DeskMatch {
   /** Usable as a `ref` target until the next snapshot or find in this desk. */
@@ -186,6 +213,8 @@ export interface DeskMatch {
   bounds: DeskBounds;
   /** The selector that finds this element on its own (what the recorder stores). */
   selector?: DeskSelectorTarget;
+  /** Optional window metadata for the window owning this element. */
+  window?: DeskMatchWindow;
 }
 
 export interface DeskWindow {
@@ -231,12 +260,30 @@ export interface DeskCapabilities {
   /** The machine's local `desk.allow-shell` setting. */
   allowShell: boolean;
   sessions: boolean;
+  /** Optional: provider implements `onRecordInput` for native local recording (BOFF-19528). */
+  nativeRecordInput?: boolean;
+  /** Optional: provider implements `pickPoint` for native click interception (BOFF-19528). */
+  nativePickPoint?: boolean;
+  /** Optional: provider implements the on-screen "being recorded" indicator (BOFF-19528). */
+  recordingIndicator?: boolean;
+  /**
+   * Optional: provider verifies `expectedWindow` immediately before injecting
+   * text for `type` actions (P2-17c). The guard refuses a bound `type` action
+   * fail-closed with `UNSUPPORTED_ON_DESK` unless this is `true`.
+   */
+  enforcesExpectedWindow?: boolean;
 }
 
 /** What one provider reports; the meta plugin adds the meta-level fields. */
 export type DeskProviderCapabilities = Pick<
   DeskCapabilities,
-  "actions" | "targetKinds" | "selectorPlatforms"
+  | "actions"
+  | "targetKinds"
+  | "selectorPlatforms"
+  | "nativeRecordInput"
+  | "nativePickPoint"
+  | "recordingIndicator"
+  | "enforcesExpectedWindow"
 >;
 
 // ---------------------------------------------------------------------------
@@ -480,4 +527,129 @@ export interface DeskRecordEvent {
     cropPngBase64?: string;
     nearbyText?: string;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Native recording input, click picker, and on-screen indicators (BOFF-19528)
+// ---------------------------------------------------------------------------
+
+/**
+ * A point on the virtual desktop in signed screen pixels (`-32_767..32_767`,
+ * matching `DeskBounds` so monitors positioned left of or above the primary
+ * display are representable).
+ */
+export interface DeskPoint {
+  x: number;
+  y: number;
+}
+
+/** Result of native click-interception picking (`pickPoint`), in signed virtual-desktop pixels. */
+export interface DeskPickPointResult extends DeskPoint {
+  button?: DeskPointerButton;
+}
+
+/** Coarse local user input reported by `onUserInput` (never injected input). */
+export interface DeskUserInput {
+  kind: "pointer" | "keyboard";
+}
+
+/**
+ * Authoritative password-field classification reported by a native desktop
+ * provider's accessibility API (Windows UIA `IsPassword`, macOS
+ * `AXSecureTextField`, X11/AT-SPI `STATE_SENSITIVE` / `ROLE_PASSWORD_TEXT`).
+ */
+export type DeskFieldSecret = "secret" | "plain" | "unknown";
+
+/**
+ * Detailed local user input emitted by a desktop provider's `onRecordInput`
+ * hook for `vibe-plugin-desk`'s recorder (BOFF-19528, contract section 17).
+ * Providers must filter out synthetic/injected events (`LLMHF_INJECTED`,
+ * `LLKHF_INJECTED`, XTEST, CGEventSource synthetic flags).
+ */
+export type DeskProviderRecordInput =
+  | {
+      kind: "pointer";
+      /** Signed virtual-desktop pixel coordinate (`-32_767..32_767`), supporting multi-monitor layouts. */
+      x: number;
+      /** Signed virtual-desktop pixel coordinate (`-32_767..32_767`), supporting multi-monitor layouts. */
+      y: number;
+      button: DeskPointerButton;
+      /** Present with value 2 for a double click (1 or omitted for a single click). */
+      count?: 1 | 2;
+      /** Optional ISO-8601 timestamp when the provider observed the input. */
+      at?: string;
+    }
+  | {
+      kind: "key";
+      /** 1 to 8 logical key names, each at most 32 characters (e.g. ["Enter"], ["ctrl", "s"]). */
+      keys: string[];
+      /** Optional ISO-8601 timestamp when the provider observed the input. */
+      at?: string;
+    }
+  | {
+      kind: "text";
+      /** 1 to 1,000 characters typed locally by the person. */
+      text: string;
+      /** Authoritative OS accessibility password-field classification for DR10 masking. */
+      fieldSecret?: DeskFieldSecret;
+      /**
+       * Legacy boolean form of `fieldSecret` (`true` = `"secret"`, `false` = `"plain"`).
+       * Prefer `fieldSecret` in new providers; `resolveDeskFieldSecret` reads both fail-closed.
+       */
+      secret?: boolean;
+      /** Optional ISO-8601 timestamp when the provider observed the input. */
+      at?: string;
+    }
+  | {
+      kind: "window";
+      /** Foreground application identifier (exe name, bundle id, or WM_CLASS). */
+      app: string;
+      /** Optional foreground window title (untrusted screen text, DR11). */
+      title?: string;
+      /** Optional OS process name. */
+      processName?: string;
+      /** Optional ISO-8601 timestamp when the provider observed the window change. */
+      at?: string;
+    };
+
+/** Mode for an on-screen desk indicator banner/overlay (BOFF-19528). */
+export type DeskIndicatorMode = "control" | "viewing" | "recording";
+
+/**
+ * What the "in control" (or unified) on-screen indicator shows; null hides it.
+ * Absent `mode` defaults to `"control"`.
+ */
+export interface DeskIndicatorState {
+  stewardId: string;
+  stewardName: string;
+  /** ISO-8601 time the session started. */
+  since: string;
+  holderKind?: "workflow";
+  /** Optional indicator mode; defaults to `"control"` when omitted. */
+  mode?: DeskIndicatorMode;
+}
+
+/**
+ * What the "being viewed" live-view indicator shows; null hides it (contract section 10).
+ */
+export interface DeskViewingState {
+  /** ISO-8601 time the first running stream started. */
+  since: string;
+  /** Holder kind of each running stream's viewer. */
+  viewers: DeskHolderKind[];
+}
+
+/**
+ * What the "being recorded" on-screen indicator shows; null hides it (BOFF-19528).
+ * Independent of `showIndicator` and `showViewing` so providers can show
+ * control, live-view, and recording states (e.g. "FluidGrids recording — Stop")
+ * simultaneously without clobbering one another.
+ */
+export interface DeskRecordingState {
+  recordingId: string;
+  /** Display label shown on screen (e.g. "FluidGrids recording"). */
+  label: string;
+  /** ISO-8601 time the recording started. */
+  since: string;
+  holderKind: "workflow" | "steward";
 }

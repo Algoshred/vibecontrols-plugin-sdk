@@ -39,8 +39,12 @@ import type {
   DeskAction,
   DeskActionType,
   DeskCapabilities,
+  DeskIndicatorState,
   DeskJobError,
+  DeskPickPointResult,
   DeskProviderCapabilities,
+  DeskProviderRecordInput,
+  DeskRecordingState,
   DeskRunAck,
   DeskRunRequest,
   DeskRunStatus,
@@ -48,6 +52,9 @@ import type {
   DeskSubject,
   DeskTarget,
   DeskTargetKind,
+  DeskUserInput,
+  DeskViewingState,
+  DeskWindowBinding,
 } from "../desk-types/types.js";
 import {
   type DeskActError,
@@ -71,6 +78,28 @@ export interface ConfinedPaths {
   cwd?: string;
 }
 
+/** Context passed to {@link DeskBackend.act} by the guard or meta manager. */
+export interface DeskActContext {
+  deskId: string;
+  signal: AbortSignal;
+  paths: ConfinedPaths;
+  /** Optional desktop window binding verified immediately before typing (P2-17c, contract §7.4). */
+  expectedWindow?: DeskWindowBinding;
+}
+
+/** Options for {@link DeskBackend.pickPoint} native click interception (BOFF-19528). */
+export interface DeskPickPointOptions {
+  /**
+   * Maximum milliseconds to wait for the person's click before resolving to
+   * `null`. Wire `desk.pick` clamps this to `DESK_V3_LIMITS.pickTimeoutMinMs..pickTimeoutMaxMs`
+   * (1,000..119,000 ms); provider hooks accept positive finite durations up to
+   * `pickTimeoutMaxMs` (so tests may use short timeouts).
+   */
+  timeoutMs: number;
+  /** Optional abort signal to cancel the pick early (kill switch, cancel, stop). */
+  signal?: AbortSignal;
+}
+
 /** One desk implementation: the browser, x11, macOS or Windows provider. */
 export interface DeskBackend {
   /** e.g. "browser", "x11", "macos", "windows". */
@@ -88,11 +117,48 @@ export interface DeskBackend {
    * shell actions receive the confined paths in `paths`; use those, never the
    * raw `action.path` / `action.cwd`.
    */
-  act(
-    action: DeskAction,
-    context: { deskId: string; signal: AbortSignal; paths: ConfinedPaths },
-  ): Promise<DeskBackendResult>;
+  act(action: DeskAction, context: DeskActContext): Promise<DeskBackendResult>;
+  /**
+   * Optional own-machine hook (BOFF-16567): show or hide the "in control"
+   * indicator (`mode` defaults to `"control"`).
+   */
+  showIndicator?(state: DeskIndicatorState | null): void;
+  /**
+   * Optional own-machine hook (S-16552a): show or hide the "being viewed"
+   * live-view indicator, independent of `showIndicator`.
+   */
+  showViewing?(state: DeskViewingState | null): void;
+  /**
+   * Optional own-machine hook (BOFF-19528): show or hide the "being recorded"
+   * indicator (e.g. "FluidGrids recording — Stop"), independent of
+   * `showIndicator` and `showViewing`.
+   */
+  showRecording?(state: DeskRecordingState | null): void;
+  /**
+   * Optional own-machine hook (S-16567): subscribe to coarse local user mouse
+   * or keyboard input (never injected/synthetic input). Returns an unsubscribe
+   * function.
+   */
+  onUserInput?(listener: (input: DeskUserInput) => void): () => void;
+  /**
+   * Optional recorder hook (BOFF-19528): subscribe to detailed local user
+   * input (pointer clicks, keys/shortcuts, typed text with OS password-field
+   * classification, and foreground window changes), filtering out injected or
+   * synthetic events (`LLMHF_INJECTED`, XTEST, CGEventSource). Returns an
+   * unsubscribe function.
+   */
+  onRecordInput?(listener: (event: DeskProviderRecordInput) => void): () => void;
+  /**
+   * Optional native click picker hook (BOFF-19528): intercept and swallow the
+   * person's next mouse click so it does not trigger the target application,
+   * returning the screen pixel coordinates (and optional button) or `null` if
+   * cancelled or timed out.
+   */
+  pickPoint?(options: DeskPickPointOptions): Promise<DeskPickPointResult | null>;
 }
+
+/** Alias for {@link DeskBackend} used by provider and meta-plugin code. */
+export type DeskProvider = DeskBackend;
 
 export interface DeskActRequest {
   deskId: string;
@@ -394,18 +460,31 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     return {};
   }
 
+  function hasOwnTrue(value: object | undefined, key: string): boolean {
+    if (!value) return false;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    return desc !== undefined && "value" in desc && desc.value === true;
+  }
+
   /** v3 routing: refuse what the backend cannot do before it is called (DR5). */
   function route(action: DeskAction): DeskActResult | null {
     if (!backend.actions.includes(action.type)) {
       return fail("UNSUPPORTED_ON_DESK", `this ${backend.kind} desk cannot ${action.type}`);
     }
     const targets = targetsOf(action);
-    if (targets.length === 0 && !hasSnapshotOptions(action)) return null;
+    const needsWindowBinding = action.type === "type" && action.expectedWindow !== undefined;
+    if (targets.length === 0 && !hasSnapshotOptions(action) && !needsWindowBinding) return null;
     let caps: DeskProviderCapabilities | undefined;
     try {
       caps = backend.capabilities?.();
     } catch {
       return fail("DESK_OFFLINE", `the ${backend.kind} desk did not report its capabilities`);
+    }
+    if (needsWindowBinding && !hasOwnTrue(caps, "enforcesExpectedWindow")) {
+      return fail(
+        "UNSUPPORTED_ON_DESK",
+        `this ${backend.kind} desk cannot enforce expectedWindow on type`,
+      );
     }
     if (!caps && hasSnapshotOptions(action)) {
       return fail("UNSUPPORTED_ON_DESK", `this ${backend.kind} desk has no snapshot options`);
@@ -440,11 +519,22 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
     if (options.consentGranted && !options.consentGranted()) {
       return fail("LOCAL_CONSENT_OFF", "remote control is off on this machine");
     }
-    const refused = route(request.action);
+    // Snapshot the action and any window binding before awaiting path
+    // confinement so in-process mutation cannot diverge check from dispatch.
+    const rawAction = request.action;
+    const expectedWindow =
+      rawAction.type === "type" && rawAction.expectedWindow !== undefined
+        ? { ...rawAction.expectedWindow }
+        : undefined;
+    const action: DeskAction =
+      rawAction.type === "type" && expectedWindow !== undefined
+        ? { ...rawAction, expectedWindow }
+        : { ...rawAction };
+    const refused = route(action);
     if (refused) return refused;
     let paths: ConfinedPaths | DeskActResult;
     try {
-      paths = await confine(request.action);
+      paths = await confine(action);
     } catch {
       return fail("DESK_OFFLINE", "the workspace folder is not available");
     }
@@ -469,11 +559,15 @@ export function createDeskGuard(backend: DeskBackend, options: DeskGuardOptions)
       }
     });
     try {
-      const call = backend.act(request.action, {
+      const actContext: DeskActContext = {
         deskId: request.deskId,
         signal: controller.signal,
         paths,
-      });
+      };
+      if (expectedWindow !== undefined) {
+        actContext.expectedWindow = expectedWindow;
+      }
+      const call = backend.act(action, actContext);
       if (parent) {
         parent.inFlight += 1;
         const ended = () => parent.callEnded();

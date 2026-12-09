@@ -20,16 +20,34 @@
  * });
  * ```
  */
-import type { DeskAction, DeskActionType, DeskTarget } from "../desk-types/types.js";
+import type {
+  DeskAction,
+  DeskActionType,
+  DeskIndicatorState,
+  DeskPickPointResult,
+  DeskProviderRecordInput,
+  DeskRecordingState,
+  DeskTarget,
+} from "../desk-types/types.js";
+import {
+  parseDeskPickPointResult,
+  parseDeskProviderCapabilities,
+  parseDeskProviderRecordInput,
+} from "../desk-types/validators.js";
 import {
   DESK_ACTION_TYPES,
   DESK_CONTRACT_VERSION,
   DESK_ERROR_CODES,
   type DeskActResult,
   isDeskErrorCode,
+  resolveDeskFieldSecret,
 } from "../desk-types/vocabulary.js";
 import { type DeskBackend, type DeskGuardOptions, createDeskGuard } from "./index.js";
-import { isDeskTreeSnapshot } from "./memory-backend.js";
+import {
+  type MemoryDeskBackend,
+  createMemoryDeskBackend,
+  isDeskTreeSnapshot,
+} from "./memory-backend.js";
 
 export {
   createMemoryDeskBackend,
@@ -348,4 +366,306 @@ export function deskVocabularyDifferences(server: {
     );
   }
   return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Additive native recording, click-picker, and indicator contract suite (BOFF-19528)
+// ---------------------------------------------------------------------------
+
+/**
+ * Adapter for providers implementing the optional BOFF-19528 hooks
+ * (`onRecordInput`, `pickPoint`, `showRecording`, `showIndicator` recording
+ * mode). Cases for any hook a provider omits pass as no-ops.
+ */
+export interface DeskRecordContractSubject {
+  backend: DeskBackend;
+  /** Emit a simulated local input event through the provider's native watcher. */
+  emitLocalInput?(event: DeskProviderRecordInput): void | Promise<void>;
+  /** Complete an active `pickPoint` request with a click (or `null` for cancel). */
+  completePick?(result: DeskPickPointResult | null): void | Promise<void>;
+  /** Observe the current recording indicator state, when testable. */
+  currentRecordingIndicator?(): DeskRecordingState | null;
+  /** Observe the current unified indicator state, when testable. */
+  currentIndicator?(): DeskIndicatorState | null;
+}
+
+export interface DeskRecordContractCase {
+  name: string;
+  run(subject: DeskRecordContractSubject): Promise<void>;
+}
+
+export const deskRecordContractCases: readonly DeskRecordContractCase[] = [
+  {
+    name: "onRecordInput emits valid DeskProviderRecordInput events and stops after unsubscribe",
+    async run(s) {
+      if (!s.backend.onRecordInput) return;
+      check(
+        typeof s.emitLocalInput === "function",
+        "providers implementing onRecordInput must supply emitLocalInput() in DeskRecordContractSubject",
+      );
+      const received: DeskProviderRecordInput[] = [];
+      const unsubscribe = s.backend.onRecordInput((event) => {
+        received.push(event);
+      });
+      check(typeof unsubscribe === "function", "onRecordInput must return an unsubscribe function");
+      const sampleEvents: DeskProviderRecordInput[] = [
+        {
+          kind: "pointer",
+          x: -120,
+          y: 240,
+          button: "left",
+          count: 2,
+          at: "2026-12-09T00:00:00.000Z",
+        },
+        { kind: "key", keys: ["ctrl", "s"], at: "2026-12-09T00:00:01.000Z" },
+        {
+          kind: "text",
+          text: "hunter2",
+          fieldSecret: "secret",
+          at: "2026-12-09T00:00:02.000Z",
+        },
+        {
+          kind: "window",
+          app: "notepad.exe",
+          title: "Untitled - Notepad",
+          processName: "notepad",
+          at: "2026-12-09T00:00:03.000Z",
+        },
+      ];
+      try {
+        for (const ev of sampleEvents) await s.emitLocalInput(ev);
+        check(
+          received.length === sampleEvents.length,
+          `expected ${sampleEvents.length} record input events, got ${received.length}`,
+        );
+        for (const ev of received) {
+          const parsed = parseDeskProviderRecordInput(ev);
+          check(
+            parsed.ok,
+            `emitted record input failed validation: ${parsed.ok ? "" : parsed.error}`,
+          );
+        }
+        const textEv = received.find((ev) => ev.kind === "text");
+        check(
+          textEv !== undefined && resolveDeskFieldSecret(textEv) === "secret",
+          "text event must preserve authoritative password-field classification",
+        );
+      } finally {
+        unsubscribe();
+        // Unsubscribing twice must be a safe no-op.
+        unsubscribe();
+      }
+      await s.emitLocalInput({ kind: "key", keys: ["Enter"] });
+      check(
+        received.length === sampleEvents.length,
+        "onRecordInput must not emit events after unsubscribe",
+      );
+    },
+  },
+  {
+    name: "pickPoint resolves coordinates on click and null on abort, timeout, or cancel",
+    async run(s) {
+      if (!s.backend.pickPoint) return;
+      const aborted = await s.backend.pickPoint({
+        timeoutMs: 5_000,
+        signal: AbortSignal.abort(),
+      });
+      check(aborted === null, "pickPoint must resolve null when signal is already aborted");
+
+      const timedOut = await s.backend.pickPoint({ timeoutMs: 25 });
+      check(timedOut === null, "pickPoint must resolve null when timed out");
+
+      if (!s.completePick) return;
+      const clickController = new AbortController();
+      const pendingClick = s.backend.pickPoint({
+        timeoutMs: 2_000,
+        signal: clickController.signal,
+      });
+      try {
+        await s.completePick({ x: 320, y: 180, button: "left" });
+        const picked = await pendingClick;
+        check(picked !== null, "pickPoint must resolve non-null when user clicks");
+        const parsed = parseDeskPickPointResult(picked);
+        check(parsed.ok, `pickPoint result invalid: ${parsed.ok ? "" : parsed.error}`);
+        check(picked.x === 320 && picked.y === 180, "pickPoint must return clicked coordinates");
+      } finally {
+        clickController.abort();
+        await pendingClick.catch(() => null);
+      }
+
+      const cancelController = new AbortController();
+      const pendingCancel = s.backend.pickPoint({
+        timeoutMs: 2_000,
+        signal: cancelController.signal,
+      });
+      try {
+        await s.completePick(null);
+        const cancelled = await pendingCancel;
+        check(cancelled === null, "pickPoint must resolve null on cancel");
+      } finally {
+        cancelController.abort();
+        await pendingCancel.catch(() => null);
+      }
+    },
+  },
+  {
+    name: "showRecording displays and clears the recording indicator without throwing",
+    async run(s) {
+      if (!s.backend.showRecording) return;
+      check(
+        typeof s.currentRecordingIndicator === "function",
+        "providers implementing showRecording must expose currentRecordingIndicator() to certify observable recording-indicator state",
+      );
+      const state: DeskRecordingState = {
+        recordingId: "rec-contract-1",
+        label: "FluidGrids recording — Stop",
+        since: "2026-12-09T00:00:00.000Z",
+        holderKind: "workflow",
+      };
+      const assertRecordingVisible = (phase: string) => {
+        const current = s.currentRecordingIndicator?.() ?? null;
+        check(
+          current !== null &&
+            current.recordingId === state.recordingId &&
+            current.label === state.label &&
+            current.holderKind === state.holderKind,
+          `showRecording must remain active during ${phase}`,
+        );
+      };
+      let unsub: (() => void) | undefined;
+      try {
+        s.backend.showRecording(state);
+        assertRecordingVisible("activation");
+        if (s.backend.onRecordInput) {
+          unsub = s.backend.onRecordInput(() => {});
+          assertRecordingVisible("active record subscription");
+        }
+        if (s.backend.showIndicator) {
+          s.backend.showIndicator({
+            stewardId: "s-1",
+            stewardName: "Control session",
+            since: "2026-12-09T00:00:00.000Z",
+          });
+          assertRecordingVisible("showIndicator update");
+          s.backend.showIndicator(null);
+          assertRecordingVisible("showIndicator(null) clear");
+        }
+        if (s.backend.showViewing) {
+          s.backend.showViewing({
+            since: "2026-12-09T00:00:00.000Z",
+            viewers: ["person"],
+          });
+          assertRecordingVisible("showViewing update");
+          s.backend.showViewing(null);
+          assertRecordingVisible("showViewing(null) clear");
+        }
+      } finally {
+        const cleanups: Array<() => void> = [
+          () => unsub?.(),
+          () => s.backend.showIndicator?.(null),
+          () => s.backend.showViewing?.(null),
+          () => s.backend.showRecording?.(null),
+        ];
+        for (const fn of cleanups) {
+          try {
+            fn();
+          } catch {
+            // Attempt every teardown step independently so showRecording(null) always runs.
+          }
+        }
+      }
+      check(
+        s.currentRecordingIndicator() === null,
+        "showRecording(null) must clear the recording state",
+      );
+    },
+  },
+  {
+    name: "showIndicator supports recording mode additively alongside control mode",
+    async run(s) {
+      if (!s.backend.showIndicator) return;
+      const state: DeskIndicatorState = {
+        stewardId: "workflow:invoices",
+        stewardName: "FluidGrids recording — Stop",
+        since: "2026-12-09T00:00:00.000Z",
+        holderKind: "workflow",
+        mode: "recording",
+      };
+      try {
+        s.backend.showIndicator(state);
+        if (s.currentIndicator) {
+          const current = s.currentIndicator();
+          check(
+            current !== null && current.mode === "recording",
+            "showIndicator must preserve recording mode rather than dropping it",
+          );
+        }
+      } finally {
+        s.backend.showIndicator(null);
+      }
+      if (s.currentIndicator) {
+        check(s.currentIndicator() === null, "showIndicator(null) must clear the indicator state");
+      }
+    },
+  },
+  {
+    name: "capabilities flags match implemented native record, pick, and indicator hooks",
+    async run(s) {
+      if (!s.backend.capabilities) return;
+      const caps = s.backend.capabilities();
+      const parsed = parseDeskProviderCapabilities(caps);
+      check(parsed.ok, `capabilities failed validation: ${parsed.ok ? "" : parsed.error}`);
+      if (caps.nativeRecordInput === true) {
+        check(
+          typeof s.backend.onRecordInput === "function",
+          "nativeRecordInput: true requires onRecordInput()",
+        );
+        check(
+          caps.recordingIndicator === true && typeof s.backend.showRecording === "function",
+          "nativeRecordInput: true requires recordingIndicator: true and showRecording()",
+        );
+      }
+      if (caps.nativePickPoint === true) {
+        check(
+          typeof s.backend.pickPoint === "function",
+          "nativePickPoint: true requires pickPoint()",
+        );
+      }
+      if (caps.recordingIndicator === true) {
+        check(
+          typeof s.backend.showRecording === "function",
+          "recordingIndicator: true requires showRecording()",
+        );
+      }
+    },
+  },
+];
+
+/** Register every optional BOFF-19528 native record/pick/indicator contract case. */
+export function runDeskRecordContractSuite(
+  makeSubject: () => DeskRecordContractSubject | Promise<DeskRecordContractSubject>,
+  register: (name: string, fn: () => Promise<void>) => void,
+): void {
+  for (const contractCase of deskRecordContractCases) {
+    register(contractCase.name, async () => contractCase.run(await makeSubject()));
+  }
+}
+
+/** Build a {@link DeskRecordContractSubject} backed by {@link MemoryDeskBackend}. */
+export function memoryRecordContractSubject(
+  backend: MemoryDeskBackend = createMemoryDeskBackend({
+    capabilities: {
+      nativeRecordInput: true,
+      nativePickPoint: true,
+      recordingIndicator: true,
+    },
+  }),
+): DeskRecordContractSubject {
+  return {
+    backend,
+    emitLocalInput: (event) => backend.emitRecordInput(event),
+    completePick: (result) => backend.resolvePick(result),
+    currentRecordingIndicator: () => backend.recordingState,
+    currentIndicator: () => backend.indicatorState,
+  };
 }
