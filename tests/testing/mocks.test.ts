@@ -22,6 +22,22 @@ describe("createMockHostServices", () => {
     expect(hs.getAgentBaseUrl?.()).toBe("http://localhost:3005");
     expect(await hs.getAgentRecordId?.()).toBeNull();
     expect(hs.isGatewayConfigured?.()).toBe(false);
+    expect(hs.packageSignatureVerified).toBe(false);
+    expect(hs.isPackageSignatureVerified?.()).toBe(false);
+    expect(hs.pluginTrust).toEqual({
+      packageSignatureVerified: false,
+      signatureStatus: "unsigned",
+    });
+  });
+
+  it("keeps signature verification mock fields aligned when overridden", () => {
+    const hs = createMockHostServices({ packageSignatureVerified: true });
+    expect(hs.packageSignatureVerified).toBe(true);
+    expect(hs.isPackageSignatureVerified?.()).toBe(true);
+    expect(hs.pluginTrust).toEqual({
+      packageSignatureVerified: true,
+      signatureStatus: "verified",
+    });
   });
 
   it("merges overrides on top of defaults (deep)", async () => {

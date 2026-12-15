@@ -30,8 +30,11 @@
 export {
   FULL_TRUST_CAPS,
   PROVIDER_TYPES,
+  isPluginSignatureVerified,
   type PluginCapabilities,
+  type PluginSignatureStatus,
   type PluginTag,
+  type PluginTrustInfo,
   type Prerequisite,
   type PrerequisiteKind,
   type SupportedOS,
