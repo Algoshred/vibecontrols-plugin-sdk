@@ -267,6 +267,62 @@ export interface HostPlugins {
   skipInstall?(): boolean;
 }
 
+// ── Package Signature & Trust Signal (BOFF-16561 / BOFF-17532) ─────────
+
+/**
+ * Cryptographic package signature verification status reported by the host
+ * agent's BOFF-16561 signature gate.
+ *
+ * - `"verified"` — package files on disk passed cryptographic signature
+ *   verification against the agent's trust root before import.
+ * - `"legacy-unsigned"` — grandfathered pre-signing first-party pin allowed
+ *   without a signature; NOT cryptographically verified.
+ * - `"unsigned"` — loaded without a verified signature (for example under an
+ *   explicit dev override or an unverified host path).
+ */
+export type PluginSignatureStatus = "verified" | "legacy-unsigned" | "unsigned";
+
+/**
+ * Read-only package signature and trust metadata exposed to a plugin on
+ * `HostServices` (BOFF-17532). Security-sensitive plugins (such as OS desk
+ * providers) inspect this at runtime to fail closed when their own package was
+ * not cryptographically verified by the host agent.
+ */
+export interface PluginTrustInfo {
+  /** True ONLY when the package passed cryptographic signature verification. */
+  readonly packageSignatureVerified: boolean;
+  /** Detailed outcome from the agent's signature verification gate. */
+  readonly signatureStatus: PluginSignatureStatus;
+  /** Trust-root key identifier that verified the signature (present when `"verified"`). */
+  readonly keyId?: string;
+  /** Package version attested by the signature or legacy pin, if available. */
+  readonly signedVersion?: string;
+}
+
+/**
+ * Fail-closed helper for plugins checking whether their own package signature
+ * was cryptographically verified by the host agent (BOFF-16561 / BOFF-17532).
+ *
+ * Returns `true` ONLY when the host explicitly attests cryptographic
+ * verification, and `false` whenever the signal is absent, `undefined`,
+ * `false`, or `"unsigned"` / `"legacy-unsigned"`.
+ */
+export function isPluginSignatureVerified(
+  hostServices:
+    | Pick<HostServices, "packageSignatureVerified" | "isPackageSignatureVerified" | "pluginTrust">
+    | null
+    | undefined,
+): boolean {
+  if (!hostServices) return false;
+  if (typeof hostServices.isPackageSignatureVerified === "function") {
+    return hostServices.isPackageSignatureVerified() === true;
+  }
+  if (typeof hostServices.packageSignatureVerified === "boolean") {
+    return hostServices.packageSignatureVerified;
+  }
+  return hostServices.pluginTrust?.packageSignatureVerified === true;
+}
+
 // ── Host Services ──────────────────────────────────────────────────────
 
 /**
@@ -336,6 +392,28 @@ export interface HostServices {
    * untrusted plugins. Optional — metas must defensively optional-chain.
    */
   plugins?: HostPlugins;
+  /**
+   * Read-only signal set to `true` ONLY when the host agent cryptographically
+   * verified this plugin's package signature against its trust root before
+   * loading (BOFF-16561 / BOFF-17532). `false` for unsigned, dev-override,
+   * legacy-unsigned, or unverified plugins.
+   *
+   * Optional for backward compatibility with older agents; security-sensitive
+   * plugins MUST fail closed and treat `undefined` as `false`.
+   */
+  readonly packageSignatureVerified?: boolean;
+  /**
+   * Functional counterpart to `packageSignatureVerified` — returns `true` ONLY
+   * when this plugin's package signature was cryptographically verified by the
+   * host agent (BOFF-16561 / BOFF-17532). Optional for backward compatibility
+   * with older hosts; callers must fail closed.
+   */
+  isPackageSignatureVerified?(): boolean;
+  /**
+   * Read-only package signature and trust metadata for the current plugin
+   * (BOFF-17532). Optional for backward compatibility with older hosts.
+   */
+  readonly pluginTrust?: Readonly<PluginTrustInfo>;
 }
 
 // ── IframeBridge ───────────────────────────────────────────────────────

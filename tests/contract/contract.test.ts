@@ -3,9 +3,12 @@ import { describe, it, expect } from "bun:test";
 import {
   FULL_TRUST_CAPS,
   PROVIDER_TYPES,
+  isPluginSignatureVerified,
   type HostServices,
   type PluginCapabilities,
+  type PluginSignatureStatus,
   type PluginStopContext,
+  type PluginTrustInfo,
   type ProfileContext,
   type ProviderType,
   type VibePlugin,
@@ -32,6 +35,19 @@ export type _LifecycleStop = Expect<
 // ProviderType is exactly the runtime list — no hand-maintained second copy.
 export type _ProviderType = Expect<
   Equal<ProviderType, "tunnel" | "session" | "ai" | "plan" | "gitops" | "security" | "desk">
+>;
+// BOFF-17532: signature verification signal types on HostServices.
+export type _SignatureStatus = Expect<
+  Equal<PluginSignatureStatus, "verified" | "legacy-unsigned" | "unsigned">
+>;
+export type _PackageSigVerifiedProp = Expect<
+  Equal<HostServices["packageSignatureVerified"], boolean | undefined>
+>;
+export type _IsPackageSigVerifiedMethod = Expect<
+  Equal<HostServices["isPackageSignatureVerified"], (() => boolean) | undefined>
+>;
+export type _PluginTrustProp = Expect<
+  Equal<HostServices["pluginTrust"], Readonly<PluginTrustInfo> | undefined>
 >;
 
 describe("contract", () => {
@@ -120,5 +136,52 @@ describe("contract", () => {
   it("HostServices is fully optional — partial host implementations type-check", () => {
     const partial: HostServices = {};
     expect(partial.storage).toBeUndefined();
+    expect(partial.packageSignatureVerified).toBeUndefined();
+    expect(partial.isPackageSignatureVerified).toBeUndefined();
+    expect(partial.pluginTrust).toBeUndefined();
+  });
+
+  it("isPluginSignatureVerified fails closed when host signal is missing or unverified", () => {
+    expect(isPluginSignatureVerified(undefined)).toBe(false);
+    expect(isPluginSignatureVerified(null)).toBe(false);
+    expect(isPluginSignatureVerified({})).toBe(false);
+    expect(isPluginSignatureVerified({ packageSignatureVerified: false })).toBe(false);
+    expect(isPluginSignatureVerified({ isPackageSignatureVerified: () => false })).toBe(false);
+    expect(
+      isPluginSignatureVerified({
+        pluginTrust: { packageSignatureVerified: false, signatureStatus: "unsigned" },
+      }),
+    ).toBe(false);
+    expect(
+      isPluginSignatureVerified({
+        pluginTrust: {
+          packageSignatureVerified: false,
+          signatureStatus: "legacy-unsigned",
+          signedVersion: "2026.1001.1",
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("isPluginSignatureVerified returns true when host explicitly attests cryptographic verification", () => {
+    expect(isPluginSignatureVerified({ packageSignatureVerified: true })).toBe(true);
+    expect(isPluginSignatureVerified({ isPackageSignatureVerified: () => true })).toBe(true);
+    expect(
+      isPluginSignatureVerified({
+        pluginTrust: {
+          packageSignatureVerified: true,
+          signatureStatus: "verified",
+          keyId: "vc-plugins-2026-11",
+          signedVersion: "2026.1215.1",
+        },
+      }),
+    ).toBe(true);
+    // Functional getter takes precedence over stale boolean/trust fields when provided.
+    expect(
+      isPluginSignatureVerified({
+        packageSignatureVerified: true,
+        isPackageSignatureVerified: () => false,
+      }),
+    ).toBe(false);
   });
 });

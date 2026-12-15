@@ -10,6 +10,7 @@ import { mock } from "bun:test";
 
 import type {
   HostServices,
+  PluginTrustInfo,
   ProfileContext,
   ServiceRegistry,
   StorageProvider,
@@ -37,6 +38,13 @@ export function createMockHostServices(overrides: DeepPartial<HostServices> = {}
     getService: mock(() => undefined),
     listProvidersForType: mock(() => []),
   };
+
+  const defaultVerified =
+    overrides.packageSignatureVerified ?? overrides.pluginTrust?.packageSignatureVerified ?? false;
+  const defaultTrust: Readonly<PluginTrustInfo> = Object.freeze({
+    packageSignatureVerified: defaultVerified,
+    signatureStatus: defaultVerified ? "verified" : "unsigned",
+  });
 
   const base: HostServices = {
     storage,
@@ -70,6 +78,9 @@ export function createMockHostServices(overrides: DeepPartial<HostServices> = {}
     audit: { emit: mock(() => undefined) },
     telemetry: { emit: mock(() => undefined) },
     os: undefined,
+    packageSignatureVerified: defaultVerified,
+    isPackageSignatureVerified: mock(() => defaultVerified),
+    pluginTrust: defaultTrust,
   };
 
   return mergeDeep(base, overrides) as HostServices;
