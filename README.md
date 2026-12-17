@@ -105,13 +105,15 @@ log.info("started", { port: 3005 });
 ### `storage` — typed JSON-encoded helpers
 
 ```ts
-import { TypedStore, NamespaceStore } from "@vibecontrols/plugin-sdk/storage";
+import { NamespaceStore } from "@vibecontrols/plugin-sdk/storage";
 
 const ns = new NamespaceStore(hostServices.storage!, "demo");
 const settings = ns.typed<{ enabled: boolean }>("settings");
 await settings.set({ enabled: true });
 const current = await settings.get();
 ```
+
+A key belongs to its namespace. Two plugins can use `"settings"` with the same provider if each selects its own namespace. Deleting `"settings"` in `"demo"` leaves the other plugin’s value intact. Use `typed()` to encode and decode JSON. The namespace’s direct `get` and `set` methods pass values through to the provider.
 
 ### `config` — env + host config + defaults
 

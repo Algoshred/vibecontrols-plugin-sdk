@@ -72,6 +72,23 @@ describe("NamespaceStore", () => {
     expect(await t.get()).toEqual({ a: 1 });
   });
 
+  it("keeps the same key independent across plugin namespaces", async () => {
+    const { provider } = fakeStorage();
+    const first = new NamespaceStore(provider, "first");
+    const second = new NamespaceStore(provider, "second");
+    const a = first.typed<boolean>("enabled");
+    const b = second.typed<boolean>("enabled");
+
+    await a.set(true);
+    await b.set(false);
+    expect(await a.get()).toBe(true);
+    expect(await b.get()).toBe(false);
+
+    expect(await first.delete("enabled")).toBe(true);
+    expect(await a.get()).toBeNull();
+    expect(await b.get()).toBe(false);
+  });
+
   it("exposes raw get/set/delete on the namespace", async () => {
     const { provider } = fakeStorage();
     const ns = new NamespaceStore(provider, "ns");
