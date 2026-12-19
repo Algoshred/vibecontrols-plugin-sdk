@@ -125,6 +125,12 @@ const port = (await cfg.getInt("port", 3005))!;
 const apiKey = await cfg.getRequired("api_key"); // throws if missing
 ```
 
+For the port above, the SDK checks `VIBE_DEMO_PORT`, then the host setting
+`demo.port`, then the default `3005`. An empty string falls through to the
+next source. An explicit `"0"` or `"false"` still counts as a value for
+`getInt` or `getBoolean`, respectively. If both sources are empty,
+`getRequired` throws.
+
 ### `subprocess` — cross-platform process helpers
 
 ```ts

@@ -32,6 +32,29 @@ describe("ConfigManager", () => {
     expect(await new ConfigManager("demo", hs).get("key")).toBe("from-host");
   });
 
+  it("skips empty overrides and preserves an explicit host zero", async () => {
+    process.env[ENV] = "";
+    const getConfig = mock<GetConfigFn>(async () => "0");
+    const cfg = new ConfigManager("demo", { getConfig });
+    expect(await cfg.getInt("key", 5)).toBe(0);
+    expect(getConfig).toHaveBeenCalledWith("demo.key");
+  });
+
+  it("uses the default for two empty sources but rejects a required value", async () => {
+    process.env[ENV] = "";
+    const cfg = new ConfigManager("demo", { getConfig: async () => "" });
+    expect(await cfg.get("key", "fallback")).toBe("fallback");
+    await expect(cfg.getRequired("key")).rejects.toThrow("demo.key");
+  });
+
+  it("honors an explicit false without asking the host", async () => {
+    process.env[ENV] = "false";
+    const getConfig = mock<GetConfigFn>(async () => "true");
+    const cfg = new ConfigManager("demo", { getConfig });
+    expect(await cfg.getBoolean("key", true)).toBe(false);
+    expect(getConfig).not.toHaveBeenCalled();
+  });
+
   it("falls back to default when both env and host are absent", async () => {
     expect(await new ConfigManager("demo").get("key", "fallback")).toBe("fallback");
   });
